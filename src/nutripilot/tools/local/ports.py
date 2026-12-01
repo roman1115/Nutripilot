@@ -25,6 +25,7 @@ from nutripilot.domain.diet_records import (
     PlannedMeal,
     ResourceRef,
 )
+from nutripilot.domain.personal_recipes import PersonalRecipe
 from nutripilot.tools.local.models import (
     CreateMealPlanArgs,
     FeedbackRecord,
@@ -66,7 +67,12 @@ class DietTransaction(Protocol):
     def export_batches(
         self, start_date: date, end_date: date
     ) -> AsyncIterator[
-        tuple[str, list[DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood]]
+        tuple[
+            str,
+            list[
+                DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood | PersonalRecipe
+            ],
+        ]
     ]: ...
 
     async def log_media_ids(self, record_ids: list[UUID]) -> list[UUID]: ...
@@ -131,6 +137,14 @@ class DietTransaction(Protocol):
     async def list_personal_foods(self, *, include_deleted: bool = False) -> list[PersonalFood]: ...
 
     async def save_personal_food(self, food: PersonalFood) -> None: ...
+
+    async def get_personal_recipe(self, recipe_id: UUID) -> PersonalRecipe | None: ...
+
+    async def list_personal_recipes(
+        self, *, include_deleted: bool = False
+    ) -> list[PersonalRecipe]: ...
+
+    async def save_personal_recipe(self, recipe: PersonalRecipe) -> None: ...
 
     async def get_log(self, record_id: UUID) -> DietLog | None: ...
 

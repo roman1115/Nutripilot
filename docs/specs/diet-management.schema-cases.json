@@ -273,6 +273,100 @@
     {
       "id": "semantic-unowned-reference", "schema_valid": true, "semantic_expectation": "reject if record is not owned by authenticated user",
       "base": "log-delete", "changes": [{"path": ["arguments", "record_id"], "value": "99999999-9999-4999-8999-999999999999"}]
+    },
+    {
+      "id": "read-personal-recipes", "schema_valid": true,
+      "input": {"tool": "search_personal_recipes", "arguments": {"query": "番茄牛腩", "meal_type": "dinner", "limit": 5}}
+    },
+    {
+      "id": "read-personal-recipe", "schema_valid": true,
+      "input": {"tool": "get_personal_recipe", "arguments": {"name": "番茄牛腩"}}
+    },
+    {
+      "id": "reject-personal-recipe-empty-identifier", "schema_valid": true, "semantic_expectation": "reject: missing both recipe_id and name",
+      "input": {"tool": "get_personal_recipe", "arguments": {}}
+    },
+    {
+      "id": "personal-recipe-create", "schema_valid": true,
+      "input": {
+        "tool": "prepare_personal_recipe_change",
+        "arguments": {
+          "action": "create",
+          "data": {
+            "name": "家常番茄牛腩",
+            "meal_types": ["lunch", "dinner"],
+            "ingredients": [
+              {
+                "client_item_key": "beef1",
+                "name": "牛腩",
+                "quantity_text": "300g",
+                "food": {"kind": "unknown", "name": "牛腩"},
+                "quantity": {"kind": "mass", "grams": "300", "food_state": "raw"}
+              }
+            ],
+            "steps": [{"instruction": "焯水后小火慢炖40分钟。"}],
+            "provenance": {"origin": "original", "source_note": "自制家常做法"}
+          },
+          "evidence": [{"field": "operation", "source_kind": "user_message", "source_ref": "fixture-message", "original_text": "创建番茄牛腩私人食谱", "operation": "set", "status": "explicit"}]
+        }
+      }
+    },
+    {
+      "id": "personal-recipe-update", "schema_valid": true,
+      "input": {
+        "tool": "prepare_personal_recipe_change",
+        "arguments": {
+          "action": "update",
+          "recipe_id": "11111111-1111-4111-8111-111111111111",
+          "base_version": 1,
+          "data": {
+            "name": "少油番茄牛腩",
+            "meal_types": ["dinner"],
+            "ingredients": [
+              {
+                "client_item_key": "beef1",
+                "name": "牛腩",
+                "quantity_text": "250g",
+                "food": {"kind": "unknown", "name": "牛腩"},
+                "quantity": {"kind": "mass", "grams": "250", "food_state": "raw"}
+              }
+            ],
+            "steps": [{"instruction": "少油煸炒后慢炖。"}],
+            "provenance": {"origin": "original", "source_note": "减油调整"}
+          },
+          "evidence": [{"field": "operation", "source_kind": "user_message", "source_ref": "fixture-message", "original_text": "牛腩改成250克", "operation": "set", "status": "explicit"}]
+        }
+      }
+    },
+    {
+      "id": "personal-recipe-delete", "schema_valid": true,
+      "input": {
+        "tool": "prepare_personal_recipe_change",
+        "arguments": {
+          "action": "delete",
+          "recipe_id": "11111111-1111-4111-8111-111111111111",
+          "base_version": 2,
+          "evidence": [{"field": "operation", "source_kind": "user_message", "source_ref": "fixture-message", "original_text": "删除这道私人食谱", "operation": "clear", "status": "explicit"}]
+        }
+      }
+    },
+    {
+      "id": "personal-recipe-restore", "schema_valid": true,
+      "base": "personal-recipe-delete",
+      "changes": [{"path": ["arguments", "action"], "value": "restore"}]
+    },
+    {
+      "id": "reject-nested-personal-recipe", "schema_valid": false,
+      "base": "personal-recipe-create",
+      "changes": [{"path": ["arguments", "data", "ingredients", 0, "food"], "value": {"kind": "personal_recipe", "id": "11111111-1111-4111-8111-111111111111", "version": 1}}]
+    },
+    {
+      "id": "semantic-personal-recipe-mass-intake", "schema_valid": true, "semantic_expectation": "reject: personal_recipe forbids mass quantity",
+      "base": "intake-create",
+      "changes": [
+        {"path": ["arguments", "entry", "items", 0, "food"], "value": {"kind": "personal_recipe", "id": "11111111-1111-4111-8111-111111111111", "version": 1}},
+        {"path": ["arguments", "entry", "items", 0, "quantity"], "value": {"kind": "mass", "grams": "100", "food_state": "cooked"}}
+      ]
     }
   ]
 }

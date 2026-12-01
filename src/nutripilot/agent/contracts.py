@@ -95,7 +95,7 @@ class IntentOutput(BaseModel):
     answer_task: AnswerTask = Field(default_factory=AnswerTask)
     history_query: str | None = Field(default=None, min_length=1, max_length=80)
     diet_operation: Literal[
-        "query", "intake", "log_change", "plan_change", "target_change"
+        "query", "intake", "log_change", "plan_change", "target_change", "recipe_change"
     ] | None = None
 
     @model_validator(mode="before")

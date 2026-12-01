@@ -89,6 +89,7 @@ async def replay_deletions(
                     "plan": "meal_plans",
                     "planned_meal": "planned_meals",
                     "personal_food": "personal_foods",
+                    "personal_recipe": "personal_recipes",
                     "target": "nutrition_targets",
                 }[kind]
                 values = {

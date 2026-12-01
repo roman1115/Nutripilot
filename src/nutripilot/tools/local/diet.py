@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
@@ -9,6 +10,7 @@ from typing import Annotated, Any, Literal
 from pydantic import AwareDatetime, BaseModel, Field
 
 from nutripilot.application.diet_management import DietManagement
+from nutripilot.application.personal_recipe_service import PersonalRecipeMutation
 from nutripilot.domain.diet import DietError, DietModel
 from nutripilot.domain.diet_records import DietChangePreview, DietItem, IntakeDraft, ResourceRef
 from nutripilot.tools.errors import ToolRuntimeError
@@ -24,6 +26,7 @@ from nutripilot.tools.local.diet_models import (
     PrepareDietLogChange,
     PrepareIntakeDraft,
     PrepareMealPlanChange,
+    PreparePersonalRecipeChange,
     PrepareTargetChange,
     ReviseIntake,
 )
@@ -112,6 +115,7 @@ class DietDraftOperations:
         self.delete_restore_log = diet.records.prepare_delete_restore
         self.prepare_plan = diet.plans.prepare
         self.prepare_target = diet.records.prepare_target
+        self.prepare_personal_recipe = diet.personal_recipes.prepare
         self.foods = diet.foods
 
     async def prepare(
@@ -179,7 +183,59 @@ class DietDraftOperations:
                 thread_id=context.thread_id,
                 source_turn_id=context.turn_id,
             )
+        if isinstance(arguments, PreparePersonalRecipeChange):
+            recipe_change = arguments.root
+            payload: dict[str, object] = {"action": recipe_change.action}
+            if hasattr(recipe_change, "recipe_id"):
+                payload["recipe_id"] = recipe_change.recipe_id
+            if hasattr(recipe_change, "base_version"):
+                payload["base_version"] = recipe_change.base_version
+            if hasattr(recipe_change, "data"):
+                payload["data"] = recipe_change.data
+            return await self.prepare_personal_recipe(
+                owner,
+                PersonalRecipeMutation.model_validate(payload),
+                idempotency_key=key,
+                thread_id=context.thread_id,
+                source_turn_id=context.turn_id,
+            )
         raise DietError("INVALID_ARGUMENT", "Unsupported preparation request.")
+
+
+_RECIPE_INGREDIENT_HEAVY_KEYS = frozenset(
+    {"evidence_snapshot", "nutrition_snapshot", "calculation_version"}
+)
+
+
+def _compact_personal_recipe_tool_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Strip per-ingredient raw evidence snapshots from tool payloads to stay within tool budget."""
+    recipe = data.get("recipe")
+    if not isinstance(recipe, dict):
+        return data
+    ingredients = recipe.get("ingredients")
+    if not isinstance(ingredients, list):
+        return data
+    compact_ingredients = [
+        {k: v for k, v in item.items() if k not in _RECIPE_INGREDIENT_HEAVY_KEYS}
+        if isinstance(item, dict)
+        else item
+        for item in ingredients
+    ]
+    return {**data, "recipe": {**recipe, "ingredients": compact_ingredients}}
+
+
+def _warning_messages(warnings: Any) -> list[str]:
+    if not isinstance(warnings, list):
+        return []
+    messages: list[str] = []
+    for item in warnings:
+        if isinstance(item, str) and item.strip():
+            messages.append(item.strip())
+        elif isinstance(item, dict):
+            message = item.get("message")
+            if isinstance(message, str) and message.strip():
+                messages.append(message.strip())
+    return list(dict.fromkeys(messages))
 
 
 class DietToolHandler:
@@ -196,6 +252,8 @@ class DietToolHandler:
         )
         self.queries: dict[str, Callable[..., Awaitable[BaseModel]]] = {
             "search_foods": diet.queries.search,
+            "search_personal_recipes": diet.queries.search_personal_recipes,
+            "get_personal_recipe": diet.queries.get_personal_recipe,
             "get_meal_plans": diet.queries.plans,
             "get_diet_logs": diet.queries.logs,
             "get_nutrition_summary": diet.queries.summary,
@@ -228,19 +286,29 @@ class DietToolHandler:
                     raise DietError("EXPLICIT_ACTION_REQUIRED", "未授权查询已删除记录。")
                 result = await self.queries[self.name](context.user_id, arguments)
                 data = result.model_dump(mode="json")
-                if len(result.model_dump_json().encode()) > 15 * 1024:
-                    data.update(
-                        items=[],
-                        truncated=True,
-                        next_cursor=None,
-                        warnings=[
-                            {
-                                "code": "SCOPE_TOO_LARGE",
-                                "field": None,
-                                "message": "结果过长，未读完整；请缩小范围或在页面查看。",
-                            }
-                        ],
-                    )
+                if self.name == "get_personal_recipe":
+                    data = _compact_personal_recipe_tool_data(data)
+                encoded_bytes = len(
+                    json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                if encoded_bytes > 15 * 1024:
+                    if isinstance(data.get("items"), list):
+                        data.update(
+                            items=[],
+                            truncated=True,
+                            next_cursor=None,
+                            warnings=[
+                                {
+                                    "code": "SCOPE_TOO_LARGE",
+                                    "field": None,
+                                    "message": "结果过长，未读完整；请缩小范围或在页面查看。",
+                                }
+                            ],
+                        )
+                    else:
+                        preserved = _warning_messages(data.get("warnings"))
+                        preserved.append("食谱内容较长，完整明细请在「私人食谱」页面查看。")
+                        data["warnings"] = list(dict.fromkeys(preserved))
                 return data
             if not isinstance(
                 arguments,
@@ -249,6 +317,7 @@ class DietToolHandler:
                     PrepareDietLogChange,
                     PrepareMealPlanChange,
                     PrepareTargetChange,
+                    PreparePersonalRecipeChange,
                 ),
             ):
                 raise DietError("INVALID_ARGUMENT", "Unsupported preparation request.")
@@ -323,7 +392,9 @@ class DietToolHandler:
                 ),
             ).model_dump(mode="json")
         except DietError as exc:
-            raise ToolRuntimeError(exc.code, str(exc)) from exc
+            raise ToolRuntimeError(
+                exc.code, str(exc), details=exc.details or None
+            ) from exc
 
 
 def register_diet_tools(registry: ToolRegistry, diet: DietManagement) -> None:

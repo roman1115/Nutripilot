@@ -64,11 +64,19 @@ def route_after_tool(
             return "tool_failure"
         if (
             (
-                results[-1].get("tool_name") in {"create_meal_plan", "get_recipe"}
+                results[-1].get("tool_name") in {
+                    "create_meal_plan",
+                    "get_recipe",
+                    "get_personal_recipe",
+                }
                 or (
-                    results[-1].get("tool_name") == "search_meals"
+                    results[-1].get("tool_name") in {"search_meals", "search_personal_recipes"}
                     and state.get("intent")
                     in {Intent.MEAL_RECOMMENDATION.value, Intent.MEAL_ADJUSTMENT.value}
+                    and any(
+                        item.get("tool_name") == "search_meals" and item.get("status") == "success"
+                        for item in results
+                    )
                 )
             )
             and results[-1].get("status") == "success"

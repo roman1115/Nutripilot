@@ -14,6 +14,7 @@ from nutripilot.domain.diet import (
     MealType,
     NutritionSummary,
     PersonalFoodRef,
+    PersonalRecipeRef,
     Quantity,
     RecipeFood,
     RecipeFractionQuantity,
@@ -27,9 +28,14 @@ from nutripilot.domain.diet import (
 class PersonalMealItem(DietModel):
     meal_id: int | None
     name: str
-    food: Annotated[RecipeFood | IngredientFood | PersonalFoodRef, Field(discriminator="kind")]
+    food: Annotated[
+        RecipeFood | IngredientFood | PersonalFoodRef | PersonalRecipeRef,
+        Field(discriminator="kind"),
+    ]
     quantity: Quantity
     evidence: FoodEvidenceSnapshot
+    source_label: str | None = None
+    review_warnings: list[str] = Field(default_factory=list)
 
 
 class PersonalMealOption(DietModel):

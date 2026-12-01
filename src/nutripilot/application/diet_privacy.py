@@ -39,12 +39,19 @@ if TYPE_CHECKING:
 class PurgeRequest(DietModel):
     record_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     food_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
+    recipe_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     plan_ids: Annotated[list[ShortText], Field(max_length=10000)] = Field(default_factory=list)
     target_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def bounded_selection(self) -> PurgeRequest:
-        groups = (self.record_ids, self.food_ids, self.plan_ids, self.target_ids)
+        groups = (
+            self.record_ids,
+            self.food_ids,
+            self.recipe_ids,
+            self.plan_ids,
+            self.target_ids,
+        )
         if not 1 <= sum(len(group) for group in groups) <= 10000:
             raise ValueError("请选择1至10000个对象。")
         if any(len(set(group)) != len(group) for group in groups):
@@ -282,6 +289,19 @@ class DietPrivacyService:
             if request.food_ids:
                 notices.append(
                     "仅清除食物资料及其编辑副本；独立记录/餐单已冻结的营养证据和共享图片保留，须另行清除这些对象才能删除。"
+                )
+            for recipe_id in request.recipe_ids:
+                recipe = await tx.get_personal_recipe(recipe_id)
+                if recipe is None:
+                    raise DietError("NOT_FOUND", "Personal recipe not found.")
+                if recipe.deleted_at is None:
+                    raise DietError("PURGE_REQUIRES_DELETED", "请先删除私人食谱。")
+                refs.append(
+                    ResourceRef(kind="personal_recipe", id=recipe.id, version=recipe.version)
+                )
+            if request.recipe_ids:
+                notices.append(
+                    "仅清除私人食谱及其编辑副本；独立记录/餐单已冻结的营养证据和共享图片保留，须另行清除这些对象才能删除。"
                 )
             for plan_id in request.plan_ids:
                 plan = await tx.get_plan(plan_id)

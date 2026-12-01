@@ -32,12 +32,14 @@ _TOOLS_BY_INTENT: dict[str, set[str]] = {
         "get_user_feedback",
         "get_weather_context",
         "search_meals",
+        "search_personal_recipes",
     },
     Intent.MEAL_ADJUSTMENT.value: {
         "get_user_profile",
         "get_user_feedback",
         "get_weather_context",
         "search_meals",
+        "search_personal_recipes",
     },
     Intent.MEAL_PLAN.value: {
         "get_user_profile",
@@ -49,17 +51,27 @@ _TOOLS_BY_INTENT: dict[str, set[str]] = {
     Intent.NUTRITION_QUERY.value: {
         "get_user_profile", "get_nutrition", "query_dietary_guidelines",
     },
-    Intent.RECIPE_QUERY.value: {"get_user_profile", "get_recipe"},
+    Intent.RECIPE_QUERY.value: {
+        "get_user_profile", "get_recipe", "get_personal_recipe", "search_personal_recipes",
+    },
     Intent.FOOD_QUESTION.value: {
         "get_user_profile", "get_recipe", "get_nutrition", "query_dietary_guidelines",
+        "get_personal_recipe", "search_personal_recipes",
     },
     Intent.PROFILE_UPDATE.value: {"update_user_profile"},
 }
 
 
+def _prefers_personal_recipe(message: str) -> bool:
+    return any(
+        term in message
+        for term in ("我的", "私人", "个人食谱", "私房", "自制", "自己存的", "自己做的")
+    )
+
+
 class PlannerAgent:
     name = "PlannerAgent"
-    prompt_version = "planner-v18"
+    prompt_version = "planner-v19"
     system_prompt = (
         "你是工具规划 Worker。根据结构化状态选择白名单工具；一次只生成必要调用，"
         "不得虚构工具，不得决定图路由或绕过写操作确认。对于推荐、调整或计划，"
@@ -69,7 +81,9 @@ class PlannerAgent:
         "普通推荐或换菜在本轮成功检索到候选后应返回 complete=true，避免重复检索。"
         "换一批应选择本轮新候选，不必继续寻找已被排除的上一批菜名。"
         "若提供 verified_plan，创建计划必须原样采用它，禁止编造份量与营养数值。"
-        "RECIPE_QUERY 必须用 get_recipe 查询 food_name，不能用推荐或营养查询代替做法。"
+        "RECIPE_QUERY 必须用 get_recipe 或 get_personal_recipe 查询 food_name，"
+        "用户明确问“我的/私人/自制”食谱时优先调用 get_personal_recipe，"
+        "不能用推荐或营养查询代替做法。"
         "search_meals 必须传递本轮 required_ingredients，必含食材不得替换为相近食材；"
         "可以少于三道，没有匹配不能用其它食材的菜凑数。"
         "同时原样传递ingredient_any_groups，每组任选一项，组间全部满足。"
@@ -207,7 +221,10 @@ class PlannerAgent:
         except (ExecutionLimitExceeded, ExecutionOwnershipLost):
             raise
         except Exception as exc:
-            output = _fallback_plan(state)
+            output = _fallback_plan(
+                state,
+                allow_personal="get_personal_recipe" in self.registry,
+            )
             usage = result.usage if result is not None else getattr(exc, "usage", ModelUsage())
             record_worker_event(
                 self.recorder,
@@ -327,7 +344,10 @@ class PlannerAgent:
                     ]
                     output = output.model_copy(update={"complete": False, "tool_calls": calls})
         if state.get("intent") == Intent.RECIPE_QUERY.value and not state.get("tool_results"):
-            output = _fallback_plan(state)
+            output = _fallback_plan(
+                state,
+                allow_personal="get_personal_recipe" in self.registry,
+            )
         if (
             state.get("intent") == Intent.MEAL_PLAN.value
             and not output.tool_calls
@@ -384,7 +404,7 @@ class PlannerAgent:
         }
 
 
-def _fallback_plan(state: AgentState) -> PlannerOutput:
+def _fallback_plan(state: AgentState, *, allow_personal: bool = False) -> PlannerOutput:
     called = {
         str(result.get("tool_name")) for result in state.get("tool_results", [])
         if result.get("status") == "success"
@@ -435,11 +455,16 @@ def _fallback_plan(state: AgentState) -> PlannerOutput:
             name="get_nutrition",
             arguments={"food_name": state.get("slots", {}).get("food_name", "")},
         )
-    elif intent == Intent.RECIPE_QUERY.value and "get_recipe" not in called:
+    elif intent == Intent.RECIPE_QUERY.value and (
+        "get_recipe" not in called and "get_personal_recipe" not in called
+    ):
+        food_name = state.get("slots", {}).get("food_name", "")
+        use_personal = allow_personal and _prefers_personal_recipe(state.get("user_message", ""))
+        tool_name = "get_personal_recipe" if use_personal else "get_recipe"
         call = ToolCall(
-            call_id=f"{state['turn_id']}:get_recipe",
-            name="get_recipe",
-            arguments={"name": state.get("slots", {}).get("food_name", "")},
+            call_id=f"{state['turn_id']}:{tool_name}",
+            name=tool_name,
+            arguments={"name": food_name},
         )
     return PlannerOutput(
         complete=call is None,

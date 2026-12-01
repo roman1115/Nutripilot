@@ -40,6 +40,10 @@ from nutripilot.application.diet_queries import (
 )
 from nutripilot.application.intake_service import IntakeAlreadyRecorded, UserDraftEdit
 from nutripilot.application.personal_food_service import PersonalFoodMutation
+from nutripilot.application.personal_recipe_service import (
+    PersonalRecipeInput,
+    PersonalRecipeMutation,
+)
 from nutripilot.application.plan_service import RecommendedPlanMeal
 from nutripilot.domain.diet import (
     DietError,
@@ -54,6 +58,7 @@ from nutripilot.domain.diet import (
 from nutripilot.domain.diet_jobs import BackgroundJob, ExportRequest
 from nutripilot.domain.diet_records import IntakeDraft, OperationReceipt
 from nutripilot.domain.personal_meal import PersonalMealOption, personal_nutrition, with_portion
+from nutripilot.domain.personal_recipes import MealRole
 from nutripilot.infrastructure.diet_store import PostgresDietStore
 from nutripilot.tools.local.diet_models import (
     CopyMealPlan,
@@ -359,6 +364,10 @@ class PreviewRequest(DietModel):
         "personal_food_update",
         "personal_food_delete",
         "personal_food_restore",
+        "personal_recipe_create",
+        "personal_recipe_update",
+        "personal_recipe_delete",
+        "personal_recipe_restore",
         "day_status_set",
     ]
     arguments: (
@@ -372,6 +381,7 @@ class PreviewRequest(DietModel):
         | CorrectTarget
         | StopTarget
         | PersonalFoodMutation
+        | PersonalRecipeMutation
         | DayStatusRequest
         | UpdateMealPlan
         | PlanLifecycle
@@ -399,6 +409,10 @@ class PreviewRequest(DietModel):
             "personal_food_update": (PersonalFoodMutation, "update"),
             "personal_food_delete": (PersonalFoodMutation, "delete"),
             "personal_food_restore": (PersonalFoodMutation, "restore"),
+            "personal_recipe_create": (PersonalRecipeMutation, "create"),
+            "personal_recipe_update": (PersonalRecipeMutation, "update"),
+            "personal_recipe_delete": (PersonalRecipeMutation, "delete"),
+            "personal_recipe_restore": (PersonalRecipeMutation, "restore"),
             "day_status_set": (DayStatusRequest, None),
         }.get(self.operation)
         if expected is None or not isinstance(self.arguments, expected[0]):
@@ -673,11 +687,16 @@ async def get_targets(
 @router.get("/foods")
 async def search_foods(
     query: str,
+    food_kind: Literal[
+        "any", "ingredient", "recipe", "personal_food", "personal_recipe"
+    ] = "any",
     limit: int = Query(10, ge=1, le=20),
     user_id: int = Depends(identity),
     diet: DietManagement = Depends(service),
 ) -> Any:
-    return await diet.queries.search(user_id, SearchFoods(query=query, limit=limit))
+    return await diet.queries.search(
+        user_id, SearchFoods(query=query, food_kind=food_kind, limit=limit)
+    )
 
 
 @router.get("/foods/{food_id}")
@@ -712,6 +731,61 @@ async def list_personal_foods(
             include_deleted=include_deleted,
         ),
     )
+
+
+@router.get("/personal-recipes")
+async def list_personal_recipes(
+    query: str | None = None,
+    meal_type: MealType | None = None,
+    meal_role: MealRole | None = None,
+    include_deleted: bool = False,
+    cursor: str | None = None,
+    limit: int = Query(20, ge=1, le=50),
+    user_id: int = Depends(identity),
+    diet: DietManagement = Depends(service),
+) -> Any:
+    return await diet.queries.personal_recipes(
+        user_id,
+        CollectionQuery(
+            scope=CollectionScope(resource="personal_recipes"),
+            cursor=cursor,
+            limit=limit,
+            include_deleted=include_deleted,
+        ),
+        search_query=query,
+        meal_type=meal_type,
+        meal_role=meal_role,
+    )
+
+
+@router.post("/personal-recipes/calculate-preview")
+async def calculate_personal_recipe_preview(
+    payload: PersonalRecipeInput,
+    user_id: int = Depends(identity),
+    diet: DietManagement = Depends(service),
+) -> Any:
+    return await diet.personal_recipes.calculate_preview(user_id, payload)
+
+
+@router.post("/personal-recipes/from-catalog/{catalog_recipe_id}")
+async def personal_recipe_from_catalog(
+    catalog_recipe_id: int,
+    _user_id: int = Depends(identity),
+    diet: DietManagement = Depends(service),
+) -> Any:
+    return diet.personal_recipes.from_catalog_recipe(catalog_recipe_id)
+
+
+@router.get("/personal-recipes/{recipe_id}")
+async def get_personal_recipe(
+    recipe_id: UUID,
+    response: Response,
+    user_id: int = Depends(identity),
+    diet: DietManagement = Depends(service),
+) -> Any:
+    detail = await diet.personal_recipes.detail(user_id, recipe_id)
+    etag(response, detail.recipe.version)
+    return detail
 
 
 @router.get("/days/{local_date}")
@@ -1004,7 +1078,7 @@ async def upload_media(
             raise DietError("INVALID_FIELDS", "未知的上传字段。")
         files = form.getlist("files")
         kind = form.get("kind", "intake_image")
-        if kind not in ("intake_image", "label_image") or not 1 <= len(files) <= 4:
+        if kind not in ("intake_image", "label_image", "recipe_image") or not 1 <= len(files) <= 4:
             raise DietError("INVALID_FIELDS", "每次上传1至4张图片，且用途必须明确。")
         data = []
         total = 0
@@ -1019,7 +1093,10 @@ async def upload_media(
                 )
             data.append((content, upload.content_type or ""))
         assets = await parser.upload_many(
-            user_id, data, cast("Literal['intake_image', 'label_image']", kind), key=key
+            user_id,
+            data,
+            cast("Literal['intake_image', 'label_image', 'recipe_image']", kind),
+            key=key,
         )
         return {
             "items": [
@@ -1177,6 +1254,8 @@ async def prepare_preview(
         )
     if isinstance(args, PersonalFoodMutation):
         return await diet.personal_foods.prepare(user_id, args, idempotency_key=key)
+    if isinstance(args, PersonalRecipeMutation):
+        return await diet.personal_recipes.prepare(user_id, args, idempotency_key=key)
     if isinstance(args, DayStatusRequest):
         return await diet.prepare_day(user_id, args, idempotency_key=key)
     if isinstance(args, PlanLifecycle):

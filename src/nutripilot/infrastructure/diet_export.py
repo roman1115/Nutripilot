@@ -20,9 +20,12 @@ from nutripilot.domain.diet_records import (
     PersonalFood,
     PlannedMeal,
 )
+from nutripilot.domain.personal_recipes import PersonalRecipe
 
 EXPORT_LIMIT = 200 * 1024 * 1024
-type ExportResource = DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood
+type ExportResource = (
+    DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood | PersonalRecipe
+)
 
 
 def csv_bytes(rows: list[dict[str, object]], *, header: bool = True) -> bytes:
@@ -107,7 +110,7 @@ def _rows(resource: ExportResource) -> Iterator[tuple[str, dict[str, object]]]:
                 "source": resource.source,
             },
         )
-    else:
+    elif isinstance(resource, PersonalFood):
         yield (
             "personal_foods.csv",
             {
@@ -116,6 +119,20 @@ def _rows(resource: ExportResource) -> Iterator[tuple[str, dict[str, object]]]:
                 "name": resource.name,
                 "brand": resource.brand,
                 "source": resource.evidence.model_dump_json(),
+                "deleted_at": resource.deleted_at,
+            },
+        )
+    else:
+        yield (
+            "personal_recipes.csv",
+            {
+                "id": resource.id,
+                "version": resource.version,
+                "name": resource.name,
+                "nutrition_mode": resource.nutrition_mode,
+                "yield_servings": resource.yield_servings,
+                "serving_label": resource.serving_label,
+                "evidence": resource.evidence.model_dump_json(),
                 "deleted_at": resource.deleted_at,
             },
         )
@@ -137,6 +154,7 @@ class DietArchive:
                 "plans.csv",
                 "planned_items.csv",
                 "personal_foods.csv",
+                "personal_recipes.csv",
             )
         }
         self.archive = zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED)

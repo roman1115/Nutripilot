@@ -29,10 +29,13 @@ from nutripilot.tracing import TraceRecorder
 
 class IntentAgent:
     name = "IntentAgent"
-    prompt_version = "intent-v22"
+    prompt_version = "intent-v23"
     system_prompt = (
         "饮食管理意图还要设置diet_operation：只读query、记餐/草稿intake、"
-        "更正删除恢复正式记录log_change、新建或修改指定食物的餐单plan_change、营养目标target_change。"
+        "更正删除恢复正式记录log_change、新建或修改指定食物的餐单plan_change、"
+        "营养目标target_change、新建/修改/删除/恢复私人食谱recipe_change。"
+        "用户查看个人已有私人食谱列表用DIET_MANAGEMENT/query；"
+        "询问某道私人食谱怎么做仍用RECIPE_QUERY，提取food_name。"
         "你是饮食意图识别 Worker。仅依据用户消息和已有状态识别意图、抽取槽位；"
         "本人实际吃了什么、记餐、多轮补充饮食草稿、更正/删除/恢复记录、"
         "查询本人已记录摄入/营养汇总/目标/计划执行偏差，或设置营养目标，"
@@ -124,6 +127,18 @@ class IntentAgent:
         self.recorder = recorder
 
     async def run(self, state: AgentState) -> dict[str, Any]:
+        if (
+            isinstance(pending := state.get("pending_recipe_clarification"), dict)
+            and pending
+            and _matches_recipe_clarification_reply(state["user_message"], pending)
+        ):
+            return {
+                "phase": Phase.INTENT.value,
+                "intent": Intent.DIET_MANAGEMENT.value,
+                "diet_operation": "recipe_change",
+                "intent_confidence": 1.0,
+                "missing_slots": [],
+            }
         if state.get("previous_personal_options") and recommendation_save_match(
             state["user_message"]
         ):
@@ -187,6 +202,7 @@ class IntentAgent:
             if (
                 is_recipe_request(state["user_message"])
                 and output.intent not in {Intent.HEALTH_RISK, Intent.FOOD_QUESTION}
+                and not _explicit_personal_recipe_change(state["user_message"])
             ):
                 output = output.model_copy(update={"intent": Intent.RECIPE_QUERY})
             if state.get("replacing_plan") and output.intent in {
@@ -213,6 +229,10 @@ class IntentAgent:
                 output_tokens=result.usage.output_tokens,
             )
             slots, missing = _resolved_slots(state, output)
+            clear_recipe_clarification = (
+                output.intent is not Intent.DIET_MANAGEMENT
+                or output.diet_operation != "recipe_change"
+            )
             return {
                 "phase": Phase.INTENT.value,
                 "intent": output.intent.value,
@@ -223,6 +243,11 @@ class IntentAgent:
                 "history_query": output.history_query,
                 "missing_slots": missing,
                 "answer_task": _answer_task(state, output),
+                **(
+                    {"pending_recipe_clarification": None}
+                    if clear_recipe_clarification
+                    else {}
+                ),
                 "prompt_versions": {
                     **state.get("prompt_versions", {}),
                     self.name: self.prompt_version,
@@ -261,6 +286,10 @@ class IntentAgent:
                 output_tokens=usage.output_tokens,
             )
             slots, missing = _resolved_slots(state, output)
+            clear_recipe_clarification = (
+                output.intent is not Intent.DIET_MANAGEMENT
+                or output.diet_operation != "recipe_change"
+            )
             return {
                 "phase": Phase.INTENT.value,
                 "intent": output.intent.value,
@@ -270,12 +299,62 @@ class IntentAgent:
                 "active_constraints": constraint_sources(state, slots),
                 "missing_slots": missing,
                 "answer_task": _answer_task(state, output),
+                **(
+                    {"pending_recipe_clarification": None}
+                    if clear_recipe_clarification
+                    else {}
+                ),
                 "fallback_events": fallback_update(state, self.name, "MODEL_OR_SCHEMA_ERROR"),
                 "prompt_versions": {
                     **state.get("prompt_versions", {}),
                     self.name: self.prompt_version,
                 },
             }
+
+
+_RECIPE_CLARIFICATION_CANCEL_TERMS = ("取消", "算了", "不要了", "不建了", "放弃")
+_RECIPE_CLARIFICATION_SKIP_TERMS = (
+    "暂不指定",
+    "先不选",
+    "跳过",
+    "随便",
+    "都可以",
+    "直接保存",
+    "直接继续",
+    "按未知",
+    "不确定",
+    "不知道",
+)
+
+
+def _matches_recipe_clarification_reply(message: str, pending: dict[str, Any]) -> bool:
+    text = message.strip()
+    if not text:
+        return False
+    lowered = text.casefold()
+    if any(
+        term in text
+        for term in (*_RECIPE_CLARIFICATION_CANCEL_TERMS, *_RECIPE_CLARIFICATION_SKIP_TERMS)
+    ):
+        return True
+    ambiguities = pending.get("ambiguities")
+    if not isinstance(ambiguities, list) or not ambiguities:
+        return False
+    first = ambiguities[0]
+    first_candidates = first.get("candidates") if isinstance(first, dict) else None
+    count = len(first_candidates) if isinstance(first_candidates, list) else 0
+    if count > 0 and re.fullmatch(r"(?:第?\s*[1-9一二三四五六]\s*[个号项种]?)", text):
+        return True
+    for item in ambiguities:
+        if not isinstance(item, dict):
+            continue
+        for candidate in item.get("candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            name = str(candidate.get("name") or "").strip().casefold()
+            if name and name in lowered:
+                return True
+    return False
 
 
 def _explicit_intake_request(message: str) -> bool:
@@ -285,8 +364,56 @@ def _explicit_intake_request(message: str) -> bool:
     )
 
 
+def _explicit_personal_recipe_change(message: str) -> bool:
+    if any(term in message for term in ("餐单", "周计划", "计划", "记入饮食", "记一餐")):
+        return False
+    has_target = bool(
+        re.search(
+            r"私人食谱|个人食谱|私房菜谱|私房食谱|我的食谱|我(?:自己)?存的(?:菜谱|食谱)",
+            message,
+        )
+    )
+    has_verb = bool(
+        re.search(
+            r"新建|创建|保存|存一道|存成|录一道|录入|添加|新增|修改|更新|改动|改一下|编辑|删除|删掉|移除|恢复",
+            message,
+        )
+    )
+    return has_target and has_verb
+
+
+def _explicit_personal_recipe_list(message: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:我有哪些|查看|看看|列出|有哪些|搜一下|查一下|找找).{0,10}"
+            r"(?:私人食谱|个人食谱|私房菜谱|我的食谱)",
+            message,
+        )
+        and not any(term in message for term in ("怎么做", "做法", "步骤"))
+    )
+
+
 def _diet_intent(state: AgentState, output: IntentOutput) -> IntentOutput:
     message = state["user_message"]
+    if output.intent is not Intent.HEALTH_RISK:
+        if _explicit_personal_recipe_change(message):
+            return output.model_copy(
+                update={
+                    "intent": Intent.DIET_MANAGEMENT,
+                    "diet_operation": "recipe_change",
+                    "extracted_slots": {},
+                    "missing_slots": [],
+                }
+            )
+        if _explicit_personal_recipe_list(message):
+            return output.model_copy(
+                update={
+                    "intent": Intent.DIET_MANAGEMENT,
+                    "diet_operation": "query",
+                    "extracted_slots": {},
+                    "missing_slots": [],
+                }
+            )
     if (
         state.get("previous_personal_options") and output.intent is not Intent.HEALTH_RISK
         and recommendation_share_match(message)
@@ -446,7 +573,9 @@ def _resolved_slots(state: AgentState, output: IntentOutput) -> tuple[dict[str, 
     ):
         return slots, []
     if output.intent is Intent.MEAL_RECOMMENDATION and (
-        slots.get("required_ingredients") or slots.get("ingredient_any_groups")
+        slots.get("food_name")
+        or slots.get("required_ingredients")
+        or slots.get("ingredient_any_groups")
     ):
         return slots, []
     return slots, _required_missing(output, slots)

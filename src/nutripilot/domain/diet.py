@@ -170,10 +170,45 @@ class DietModel(BaseModel):
 
 
 class DietError(ValueError):
-    def __init__(self, code: str, message: str, *, field: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        field: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.field = field
+        self.details = details or {}
+
+
+class VersionedDietResource(DietModel):
+    id: UUID
+    user_id: Annotated[int, Field(strict=True, gt=0)]
+    version: Version = 1
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def timestamps_ordered(self) -> Self:
+        if self.updated_at < self.created_at:
+            raise ValueError("updated_at must not precede created_at.")
+        return self
+
+
+class AllergenFact(DietModel):
+    name: ShortText
+    state: Literal["known_present", "known_absent", "unknown"]
+    evidence_ref: ShortText | None
+    explanation: Note
+
+    @model_validator(mode="after")
+    def evidence_required(self) -> Self:
+        if self.state != "unknown" and not self.evidence_ref:
+            raise ValueError("Known allergen facts require evidence.")
+        return self
 
 
 class NutrientRange(DietModel):
@@ -275,8 +310,15 @@ class PersonalFoodRef(DietModel):
     version: Version
 
 
+class PersonalRecipeRef(DietModel):
+    kind: Literal["personal_recipe"]
+    id: UUID
+    version: Version
+
+
 FoodRef = Annotated[
-    UnknownFood | IngredientFood | RecipeFood | PersonalFoodRef, Field(discriminator="kind")
+    UnknownFood | IngredientFood | RecipeFood | PersonalFoodRef | PersonalRecipeRef,
+    Field(discriminator="kind"),
 ]
 
 
@@ -391,6 +433,13 @@ class ProposedItem(DietModel):
             self.quantity, (RecipeFractionQuantity, CookedMassQuantity)
         ):
             raise ValueError("Recipe quantities require a recipe reference.")
+        if isinstance(self.food, PersonalRecipeRef) and isinstance(
+            self.quantity, (MassQuantity, MassRangeQuantity)
+        ):
+            raise ValueError(
+                "Personal recipes require recipe_fraction, cooked_mass, "
+                "servings, or unknown quantity."
+            )
         return self
 
 
@@ -546,7 +595,7 @@ class NutritionSnapshot(DietModel):
 
 class FoodEvidenceSnapshot(DietModel):
     evidence_id: ShortText
-    source_kind: Literal["catalog", "label", "user_report", "model_estimate"]
+    source_kind: Literal["catalog", "label", "user_report", "model_estimate", "personal_recipe"]
     source_ref: Annotated[str, StringConstraints(min_length=1, max_length=500)]
     source_version: ShortText
     retrieved_at: AwareDatetime
@@ -557,6 +606,9 @@ class FoodEvidenceSnapshot(DietModel):
     calculation_note: Annotated[str, StringConstraints(max_length=2000)]
     serving_evidence_id: str | None = None
     serving_grams: Grams | None = None
+    yield_servings: PositiveDecimal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     model_name: str | None = None
     prompt_version: str | None = None
     media_id: UUID | None = None
@@ -611,6 +663,9 @@ def calculate_nutrition(
                 scale = (quantity.count, quantity.count)
             elif evidence.basis_quantity == "per_100g" and evidence.serving_grams is not None:
                 factor = quantity.count * evidence.serving_grams / 100
+                scale = (factor, factor)
+            elif evidence.basis_quantity == "recipe_batch" and evidence.yield_servings is not None:
+                factor = quantity.count / evidence.yield_servings
                 scale = (factor, factor)
             else:
                 return NutritionSnapshot.unknown("serving_basis_unavailable")

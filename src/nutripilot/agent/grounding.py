@@ -14,6 +14,18 @@ _ESTIMATE_WARNING = (
 )
 
 
+def _warning_text(warning: Any) -> str | None:
+    if isinstance(warning, str):
+        text = warning.strip()
+        return text or None
+    if isinstance(warning, dict):
+        message = warning.get("message")
+        if isinstance(message, str):
+            text = message.strip()
+            return text or None
+    return None
+
+
 def ground_recommendation_facts(
     response: FinalResponse,
     tool_results: list[dict[str, Any]],
@@ -26,10 +38,21 @@ def ground_recommendation_facts(
     recipe = _latest_data(tool_results, "get_recipe")
     if recipe:
         return _ground_recipe(recipe)
+    personal_recipe = _latest_data(tool_results, "get_personal_recipe")
+    if personal_recipe and isinstance(personal_recipe.get("recipe"), dict):
+        return _ground_personal_recipe(personal_recipe)
+    personal_search = _latest_data(tool_results, "search_personal_recipes")
+    personal_hits = [
+        item
+        for item in personal_search.get("items", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("recipe_ref"), dict)
+        and (item.get("recommendation_eligible") or item.get("explicit_match"))
+    ][:3]
     if not any(
         result.get("tool_name") == "search_meals" and result.get("status") == "success"
         for result in tool_results
-    ):
+    ) and not personal_hits:
         if require_meal_evidence or response.recommendations or any(
             result.get("tool_name") == "search_meals" for result in tool_results
         ):
@@ -188,21 +211,51 @@ def ground_recommendation_facts(
         explanations = [f"{item.name}：{item.reason}" for item in grounded if item.reason]
         if explanations:
             message += "\n\n" + "\n".join(explanations)
-    if not auto_select and grounded and not plan:
+        if personal_hits:
+            for item in personal_hits:
+                ref = item["recipe_ref"]
+                ref_id = ref.get("id")
+                version = ref.get("version", 1)
+                if ref_id:
+                    citations.append(
+                        Citation(
+                            source_id=f"personal_recipe:{ref_id}",
+                            title=f"{item['name']}（私人食谱 v{version}）",
+                            source_type="personal_recipe",
+                        )
+                    )
+                warnings.extend(
+                    text for w in item.get("warnings", []) if (text := _warning_text(w))
+                )
+            warnings.append("餐食过敏原标注不涵盖制作过程中的交叉接触，请核对实际食材。")
+            warnings = list(dict.fromkeys(warnings))
+            personal_labels = "、".join(
+                f"{item['name']}（私人食谱 v{item['recipe_ref'].get('version', 1)}）"
+                for item in personal_hits
+            )
+            if grounded:
+                message += f"\n\n另附上符合当前条件的私人食谱参考：{personal_labels}。"
+            else:
+                message = f"根据你的私人食谱，可以考虑：{personal_labels}。"
+                if any(not item.get("recommendation_eligible") for item in personal_hits):
+                    message += "部分食谱包含未核验项或缺失数据，请先核对注意事项再制作。"
+    if not auto_select and (grounded or personal_hits) and not plan:
         message = "本次未能完成可靠的推荐说明，以下仅保留已核对的菜品与整菜营养估算。"
-    elif not auto_select and meals and not grounded and not plan:
+    elif not auto_select and meals and not grounded and not personal_hits and not plan:
         message = "检索到了候选，但这次未能完成可靠选择，请稍后重试。"
     return response.model_copy(
         update={
             "status": (
-                "completed" if plan
+                "completed" if (plan or personal_hits)
                 else response.status if grounded or not auto_select else "degraded"
             ),
             "message": message,
             "recommendations": grounded,
             "citations": citations,
             "warnings": warnings,
-            "suggested_actions": ["换一批菜品"] if plan or grounded else ["调整条件"],
+            "suggested_actions": (
+                ["换一批菜品"] if (plan or grounded or personal_hits) else ["调整条件"]
+            ),
         }
     )
 
@@ -397,6 +450,58 @@ def _ground_recipe(data: dict[str, Any]) -> FinalResponse:
         ],
         warnings=[_allergen_warning(data)],
         suggested_actions=[f"查询{data['name']}的营养"],
+    )
+
+
+def _ground_personal_recipe(data: dict[str, Any]) -> FinalResponse:
+    recipe = data["recipe"]
+    citation = data.get("citation") or {}
+    name = str(recipe.get("name") or "私人食谱")
+    version = recipe.get("version", 1)
+    mode_label = (
+        "原料汇总估算（未校正烹调损耗）"
+        if recipe.get("nutrition_mode") == "ingredient_calculated"
+        else "本人手填整批"
+    )
+    ingredient_lines = []
+    for item in recipe.get("ingredients", []):
+        qty = str(item.get("quantity_text") or "").strip()
+        line = f"- {item.get('name_snapshot', '')} {qty}".strip()
+        if item.get("optional"):
+            line += "（可选）"
+        if not item.get("consumed", True):
+            line += "（不计入食用）"
+        ingredient_lines.append(line)
+    step_lines = [
+        f"{index}. {step.get('instruction', '').strip()}"
+        for index, step in enumerate(recipe.get("steps", []), start=1)
+        if step.get("instruction")
+    ]
+    sections = [
+        f"{name}（来自你的私人食谱 v{version}，营养依据：{mode_label}）",
+        "食材\n" + ("\n".join(ingredient_lines) or "未提供食材"),
+        "做法\n" + ("\n".join(step_lines) or "未提供步骤"),
+    ]
+    warnings = list(
+        dict.fromkeys(
+            [
+                *(text for item in data.get("warnings", []) if (text := _warning_text(item))),
+                "私人食谱及过敏原标注不涵盖制作过程中的交叉接触，请核对实际食材。",
+            ]
+        )
+    )
+    return FinalResponse(
+        message="\n\n".join(sections),
+        citations=[
+            Citation(
+                source_id=str(
+                    citation.get("source_id") or f"personal_recipe:{recipe['id']}"
+                ),
+                title=str(citation.get("title") or f"{name}（私人食谱 v{version}）"),
+                source_type="personal_recipe",
+            )
+        ],
+        warnings=warnings,
     )
 
 

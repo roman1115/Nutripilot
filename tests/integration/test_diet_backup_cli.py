@@ -29,6 +29,7 @@ from nutripilot.infrastructure.diet_schema import (
     DIET_SCHEMA_V2,
     DIET_SCHEMA_V3,
     DIET_SCHEMA_V4,
+    DIET_SCHEMA_V5,
 )
 from nutripilot.infrastructure.diet_store import PostgresDietStore
 
@@ -63,7 +64,13 @@ async def test_offline_backup_command_restores_media_and_replays_current_deletio
                     "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(user_id,idempotency_key))"
                 )
             )
-            for statement in (*DIET_SCHEMA_V1, *DIET_SCHEMA_V2, *DIET_SCHEMA_V3, *DIET_SCHEMA_V4):
+            for statement in (
+                *DIET_SCHEMA_V1,
+                *DIET_SCHEMA_V2,
+                *DIET_SCHEMA_V3,
+                *DIET_SCHEMA_V4,
+                *DIET_SCHEMA_V5,
+            ):
                 await connection.execute(text(statement))
         journal = DeletionJournal(tmp_path / "journal")
         media = PrivateFiles(tmp_path / "source-media")

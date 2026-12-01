@@ -43,6 +43,7 @@ from nutripilot.domain.diet_records import (
     ResourceRef,
     ServingEvidence,
 )
+from nutripilot.domain.personal_recipes import PersonalRecipe
 from nutripilot.tools.local.ports import DietTransaction
 
 if TYPE_CHECKING:
@@ -90,6 +91,7 @@ def _contains_reference(value: object, ref: ResourceRef) -> bool:
             "planned_meal": "planned_meal_id",
             "log": "record_id",
             "personal_food": "food_id",
+            "personal_recipe": "recipe_id",
             "target": "target_id",
         }.get(ref.kind)
         if field_name and value.get(field_name) == str(ref.id):
@@ -104,6 +106,7 @@ def _revision_matches(value: DietRevisionResource, refs: list[ResourceRef]) -> b
         DietPlan: "plan",
         PlannedMeal: "planned_meal",
         PersonalFood: "personal_food",
+        PersonalRecipe: "personal_recipe",
         NutritionTarget: "target",
     }
     return not isinstance(value, DietDayDeclaration) and any(
@@ -113,14 +116,16 @@ def _revision_matches(value: DietRevisionResource, refs: list[ResourceRef]) -> b
 
 async def _purge_resource(
     tx: DietTransaction, ref: ResourceRef
-) -> DietPlan | PlannedMeal | PersonalFood | NutritionTarget | None:
-    resource: DietPlan | PlannedMeal | PersonalFood | NutritionTarget | None
+) -> DietPlan | PlannedMeal | PersonalFood | PersonalRecipe | NutritionTarget | None:
+    resource: DietPlan | PlannedMeal | PersonalFood | PersonalRecipe | NutritionTarget | None
     if ref.kind == "plan":
         resource = await tx.get_plan(str(ref.id))
     elif ref.kind == "planned_meal":
         resource = await tx.get_planned_meal(ref.uuid)
     elif ref.kind == "personal_food":
         resource = await tx.get_personal_food(ref.uuid)
+    elif ref.kind == "personal_recipe":
+        resource = await tx.get_personal_recipe(ref.uuid)
     elif ref.kind == "target":
         resource = next((target for target in await tx.list_targets() if target.id == ref.id), None)
     else:
@@ -142,6 +147,7 @@ class _MemoryData:
     plans: dict[str, DietPlan] = field(default_factory=dict)
     planned_meals: dict[UUID, PlannedMeal] = field(default_factory=dict)
     personal_foods: dict[UUID, PersonalFood] = field(default_factory=dict)
+    personal_recipes: dict[UUID, PersonalRecipe] = field(default_factory=dict)
     receipts: dict[tuple[str, str], OperationReceipt] = field(default_factory=dict)
     revisions: list[tuple[DietRevisionResource | None, DietRevisionResource, UUID]] = field(
         default_factory=list
@@ -196,7 +202,12 @@ class MemoryDietTransaction:
     async def export_batches(
         self, start_date: date, end_date: date
     ) -> AsyncIterator[
-        tuple[str, list[DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood]]
+        tuple[
+            str,
+            list[
+                DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood | PersonalRecipe
+            ],
+        ]
     ]:
         logs = [
             log
@@ -206,7 +217,10 @@ class MemoryDietTransaction:
         if len(logs) > 10000:
             raise DietError("EXPORT_TOO_LARGE", "每次最多10000条记录，请拆分日期范围。")
         groups: dict[
-            str, list[DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood]
+            str,
+            list[
+                DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood | PersonalRecipe
+            ],
         ] = {
             "logs": list(logs),
             "plans": [
@@ -221,6 +235,7 @@ class MemoryDietTransaction:
             ],
             "targets": list(self._data.targets.values()),
             "personal_foods": list(self._data.personal_foods.values()),
+            "personal_recipes": list(self._data.personal_recipes.values()),
         }
         for kind, values in groups.items():
             for offset in range(0, max(1, len(values)), 100):
@@ -298,6 +313,7 @@ class MemoryDietTransaction:
             ],
             targets=await self.list_targets(),
             personal_foods=await self.list_personal_foods(include_deleted=True),
+            personal_recipes=await self.list_personal_recipes(include_deleted=True),
         )
 
     async def expired_logs(self, now: datetime, limit: int = 100) -> list[DietLog]:
@@ -386,6 +402,7 @@ class MemoryDietTransaction:
             ResourceRef(kind=kind, id=value.id, version=value.version)
             for kind, values in (
                 ("personal_food", self._data.personal_foods.values()),
+                ("personal_recipe", self._data.personal_recipes.values()),
                 ("plan", self._data.plans.values()),
                 ("planned_meal", self._data.planned_meals.values()),
             )
@@ -479,6 +496,8 @@ class MemoryDietTransaction:
             del self._data.planned_meals[ref.uuid]
         elif ref.kind == "personal_food":
             del self._data.personal_foods[ref.uuid]
+        elif ref.kind == "personal_recipe":
+            del self._data.personal_recipes[ref.uuid]
         else:
             del self._data.targets[ref.uuid]
         return list(media)
@@ -517,9 +536,17 @@ class MemoryDietTransaction:
             for food in self._data.personal_foods.values()
         ):
             return True
+        if any(
+            media_id in recipe.media_ids
+            or recipe.evidence.media_id == media_id
+            or media_id in recipe.evidence.media_ids
+            for recipe in self._data.personal_recipes.values()
+        ):
+            return True
         resources = [
             *self._data.logs.values(),
             *self._data.planned_meals.values(),
+            *self._data.personal_recipes.values(),
             *self._data.previews.values(),
             *(
                 value
@@ -648,6 +675,29 @@ class MemoryDietTransaction:
         if await self.get_tombstone("personal_food", food.id):
             raise DietError("RESOURCE_PURGED", "Food was purged.")
         self._data.personal_foods[food.id] = copy.deepcopy(food)
+
+    async def get_personal_recipe(self, recipe_id: UUID) -> PersonalRecipe | None:
+        return copy.deepcopy(self._data.personal_recipes.get(recipe_id))
+
+    async def list_personal_recipes(
+        self, *, include_deleted: bool = False
+    ) -> list[PersonalRecipe]:
+        return copy.deepcopy(
+            sorted(
+                (
+                    recipe
+                    for recipe in self._data.personal_recipes.values()
+                    if include_deleted or recipe.deleted_at is None
+                ),
+                key=lambda recipe: (-recipe.updated_at.timestamp(), recipe.id),
+            )
+        )
+
+    async def save_personal_recipe(self, recipe: PersonalRecipe) -> None:
+        _check_owner(self.state.user_id, recipe.user_id)
+        if await self.get_tombstone("personal_recipe", recipe.id):
+            raise DietError("RESOURCE_PURGED", "Personal recipe was purged.")
+        self._data.personal_recipes[recipe.id] = copy.deepcopy(recipe)
 
     async def get_log(self, record_id: UUID) -> DietLog | None:
         return copy.deepcopy(self._data.logs.get(record_id))
@@ -916,7 +966,12 @@ class PostgresDietTransaction:
     async def export_batches(
         self, start_date: date, end_date: date
     ) -> AsyncIterator[
-        tuple[str, list[DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood]]
+        tuple[
+            str,
+            list[
+                DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood | PersonalRecipe
+            ],
+        ]
     ]:
         values: dict[str, Any] = {
             "owner": self.state.user_id,
@@ -941,6 +996,7 @@ class PostgresDietTransaction:
             ("planned_meals", "planned_meals", "local_date BETWEEN :start AND :end"),
             ("targets", "nutrition_targets", "TRUE"),
             ("personal_foods", "personal_foods", "TRUE"),
+            ("personal_recipes", "personal_recipes", "TRUE"),
         ):
             after: str | None = None
             while True:
@@ -959,7 +1015,14 @@ class PostgresDietTransaction:
                     .mappings()
                     .all()
                 )
-                result: list[DietLog | DietPlan | PlannedMeal | NutritionTarget | PersonalFood]
+                result: list[
+                    DietLog
+                    | DietPlan
+                    | PlannedMeal
+                    | NutritionTarget
+                    | PersonalFood
+                    | PersonalRecipe
+                ]
                 if kind == "logs":
                     result = list(await self._logs(list(rows)))
                 elif kind == "planned_meals":
@@ -968,6 +1031,8 @@ class PostgresDietTransaction:
                     result = [self._plan(row) for row in rows]
                 elif kind == "personal_foods":
                     result = [self._personal_food(row) for row in rows]
+                elif kind == "personal_recipes":
+                    result = [self._personal_recipe(row) for row in rows]
                 else:
                     result = [self._target(row) for row in rows]
                 yield kind, result
@@ -1093,6 +1158,7 @@ class PostgresDietTransaction:
             ],
             targets=await self.list_targets(),
             personal_foods=await self.list_personal_foods(include_deleted=True),
+            personal_recipes=await self.list_personal_recipes(include_deleted=True),
         )
 
     async def expired_logs(self, now: datetime, limit: int = 100) -> list[DietLog]:
@@ -1229,6 +1295,9 @@ class PostgresDietTransaction:
             SELECT 'personal_food' AS kind,id::TEXT AS id,version,deleted_at FROM personal_foods
               WHERE user_id=:owner AND deleted_at<=:cutoff
             UNION ALL
+            SELECT 'personal_recipe',id::TEXT,version,deleted_at FROM personal_recipes
+              WHERE user_id=:owner AND deleted_at<=:cutoff
+            UNION ALL
             SELECT 'plan',id,version,deleted_at FROM meal_plans
               WHERE user_id=:owner AND title IS NOT NULL AND deleted_at<=:cutoff
             UNION ALL
@@ -1275,6 +1344,7 @@ class PostgresDietTransaction:
                 "plan": "plan_id",
                 "planned_meal": "planned_meal_id",
                 "personal_food": "food_id",
+                "personal_recipe": "recipe_id",
                 "target": "target_id",
             }[affected.kind]
             values["vars"] = json.dumps({"kind": affected.kind, "id": str(affected.id)})
@@ -1378,6 +1448,7 @@ class PostgresDietTransaction:
         resource_table = {
             "plan": "meal_plans",
             "personal_food": "personal_foods",
+            "personal_recipe": "personal_recipes",
             "target": "nutrition_targets",
         }.get(ref.kind)
         if resource_table:
@@ -1431,6 +1502,10 @@ class PostgresDietTransaction:
               AND state NOT IN ('discarded','expired') AND body->'media_ids' @> CAST(:ids AS JSONB))
             OR EXISTS(SELECT 1 FROM personal_foods WHERE user_id=:owner
               AND (source->>'media_id'=:id OR source->'media_ids' @> CAST(:ids AS JSONB)))
+            OR EXISTS(SELECT 1 FROM personal_recipes WHERE user_id=:owner
+              AND (body->'media_ids' @> CAST(:ids AS JSONB)
+                OR body->'evidence'->>'media_id'=:id
+                OR body->'evidence'->'media_ids' @> CAST(:ids AS JSONB)))
             OR EXISTS(SELECT 1 FROM diet_log_items WHERE user_id=:owner
               AND (body->'evidence_snapshot'->>'media_id'=:id
                 OR body->'evidence_snapshot'->'media_ids' @> CAST(:ids AS JSONB)))
@@ -1898,6 +1973,110 @@ class PostgresDietTransaction:
         if result.rowcount != 1:
             raise DietError("NOT_FOUND", "Personal food not found.")
 
+    @staticmethod
+    def _personal_recipe(row: RowMapping) -> PersonalRecipe:
+        payload = _json_payload(row["body"])
+        recipe = PersonalRecipe.model_validate(
+            {
+                **payload,
+                "id": row["id"],
+                "user_id": row["user_id"],
+                "version": row["version"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "deleted_at": row["deleted_at"],
+            }
+        )
+        if (
+            recipe.name != row["name"]
+            or recipe.nutrition_mode != row["nutrition_mode"]
+            or recipe.yield_servings != row["yield_servings"]
+            or recipe.serving_label != row["serving_label"]
+            or recipe.yield_cooked_grams != row["yield_cooked_grams"]
+            or recipe.meal_role != row["meal_role"]
+            or list(recipe.meal_types) != row["meal_types"]
+            or [fact.model_dump(mode="json") for fact in recipe.allergens] != row["allergens"]
+        ):
+            raise DietError("PERSISTENCE_CONFLICT", "Personal recipe metadata is inconsistent.")
+        return recipe
+
+    async def get_personal_recipe(self, recipe_id: UUID) -> PersonalRecipe | None:
+        row = (
+            (
+                await self.connection.execute(
+                    text("SELECT * FROM personal_recipes WHERE user_id=:owner AND id=:id"),
+                    {"owner": self.state.user_id, "id": recipe_id},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return self._personal_recipe(row) if row else None
+
+    async def list_personal_recipes(
+        self, *, include_deleted: bool = False
+    ) -> list[PersonalRecipe]:
+        rows = (
+            (
+                await self.connection.execute(
+                    text(
+                        "SELECT * FROM personal_recipes WHERE user_id=:owner "
+                        "AND (:deleted OR deleted_at IS NULL) "
+                        "ORDER BY updated_at DESC, id"
+                    ),
+                    {"owner": self.state.user_id, "deleted": include_deleted},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        return [self._personal_recipe(row) for row in rows]
+
+    async def save_personal_recipe(self, recipe: PersonalRecipe) -> None:
+        _check_owner(self.state.user_id, recipe.user_id)
+        if await self.get_tombstone("personal_recipe", recipe.id):
+            raise DietError("RESOURCE_PURGED", "Personal recipe was purged.")
+        result = await self.connection.execute(
+            text("""
+            INSERT INTO personal_recipes(
+              id,user_id,version,name,nutrition_mode,yield_servings,serving_label,
+              yield_cooked_grams,meal_role,meal_types,allergens,body,
+              created_at,updated_at,deleted_at)
+            VALUES (:id,:user_id,:version,:name,:nutrition_mode,:yield_servings,:serving_label,
+              :yield_cooked_grams,:meal_role,CAST(:meal_types AS JSONB),
+              CAST(:allergens AS JSONB),CAST(:body AS JSONB),
+              :created_at,:updated_at,:deleted_at)
+            ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,name=EXCLUDED.name,
+              nutrition_mode=EXCLUDED.nutrition_mode,yield_servings=EXCLUDED.yield_servings,
+              serving_label=EXCLUDED.serving_label,
+              yield_cooked_grams=EXCLUDED.yield_cooked_grams,meal_role=EXCLUDED.meal_role,
+              meal_types=EXCLUDED.meal_types,allergens=EXCLUDED.allergens,body=EXCLUDED.body,
+              updated_at=EXCLUDED.updated_at,deleted_at=EXCLUDED.deleted_at
+            WHERE personal_recipes.user_id=EXCLUDED.user_id
+            """),
+            {
+                "id": recipe.id,
+                "user_id": recipe.user_id,
+                "version": recipe.version,
+                "name": recipe.name,
+                "nutrition_mode": recipe.nutrition_mode,
+                "yield_servings": recipe.yield_servings,
+                "serving_label": recipe.serving_label,
+                "yield_cooked_grams": recipe.yield_cooked_grams,
+                "meal_role": recipe.meal_role,
+                "meal_types": json.dumps(list(recipe.meal_types)),
+                "allergens": json.dumps(
+                    [fact.model_dump(mode="json") for fact in recipe.allergens]
+                ),
+                "body": recipe.model_dump_json(),
+                "created_at": recipe.created_at,
+                "updated_at": recipe.updated_at,
+                "deleted_at": recipe.deleted_at,
+            },
+        )
+        if result.rowcount != 1:
+            raise DietError("NOT_FOUND", "Personal recipe not found.")
+
     async def get_log(self, record_id: UUID) -> DietLog | None:
         row = (
             (
@@ -2176,6 +2355,7 @@ class PostgresDietTransaction:
                     PlannedMeal: "planned_meal",
                     DietPlan: "plan",
                     PersonalFood: "personal_food",
+                    PersonalRecipe: "personal_recipe",
                     DietDayDeclaration: "day_status",
                 }[type(after)],
                 "operation": receipt.operation,

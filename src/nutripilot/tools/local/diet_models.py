@@ -26,6 +26,7 @@ from nutripilot.domain.diet import (
     TemporalFields,
     Version,
 )
+from nutripilot.domain.personal_recipes import MealRole, PersonalRecipeInput
 
 Cursor = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
 Limit = Annotated[int, Field(strict=True, ge=1, le=50)]
@@ -58,9 +59,40 @@ Scope = Annotated[RangeScope | IDScope, Field(discriminator="kind")]
 class SearchFoods(DietModel):
     nonnullable_optional_fields = frozenset({"food_state"})
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-    food_kind: Literal["any", "ingredient", "recipe", "personal_food"] = "any"
+    food_kind: Literal["any", "ingredient", "recipe", "personal_food", "personal_recipe"] = "any"
     food_state: FoodState | None = None
     limit: Annotated[int, Field(strict=True, ge=1, le=20)] = 10
+
+
+class SearchPersonalRecipes(DietModel):
+    nonnullable_optional_fields = frozenset({"query", "meal_type", "meal_role"})
+    query: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+    ] | None = None
+    meal_type: MealType | None = None
+    meal_role: MealRole | None = None
+    required_ingredients: Annotated[list[ShortText], Field(max_length=10)] = Field(
+        default_factory=list
+    )
+    excluded_allergens: Annotated[list[ShortText], Field(max_length=20)] = Field(
+        default_factory=list
+    )
+    excluded_ingredients: Annotated[list[ShortText], Field(max_length=20)] = Field(
+        default_factory=list
+    )
+    limit: Annotated[int, Field(strict=True, ge=1, le=20)] = 10
+
+
+class GetPersonalRecipe(DietModel):
+    nonnullable_optional_fields = frozenset({"recipe_id", "name"})
+    recipe_id: UUID | None = None
+    name: ShortText | None = None
+
+    @model_validator(mode="after")
+    def require_identifier(self) -> Self:
+        if self.recipe_id is None and self.name is None:
+            raise ValueError("Provide either recipe_id or name.")
+        return self
 
 
 class GetRecommendationContext(DietModel):
@@ -387,8 +419,42 @@ class PrepareTargetChange(
     pass
 
 
+class CreatePersonalRecipe(DietModel):
+    action: Literal["create"]
+    data: PersonalRecipeInput
+    evidence: EvidenceList
+
+
+class UpdatePersonalRecipe(DietModel):
+    action: Literal["update"]
+    recipe_id: UUID
+    base_version: Version
+    data: PersonalRecipeInput
+    evidence: EvidenceList
+
+
+class DeleteRestorePersonalRecipe(DietModel):
+    action: Literal["delete", "restore"]
+    recipe_id: UUID
+    base_version: Version
+    evidence: EvidenceList
+
+
+class PreparePersonalRecipeChange(
+    RootModel[
+        Annotated[
+            CreatePersonalRecipe | UpdatePersonalRecipe | DeleteRestorePersonalRecipe,
+            Field(discriminator="action"),
+        ]
+    ]
+):
+    pass
+
+
 DIET_ARGUMENT_MODELS: dict[str, type[BaseModel]] = {
     "search_foods": SearchFoods,
+    "search_personal_recipes": SearchPersonalRecipes,
+    "get_personal_recipe": GetPersonalRecipe,
     "get_meal_plans": GetMealPlans,
     "get_diet_logs": GetDietLogs,
     "get_nutrition_summary": GetNutritionSummary,
@@ -399,4 +465,5 @@ DIET_ARGUMENT_MODELS: dict[str, type[BaseModel]] = {
     "prepare_diet_log_change": PrepareDietLogChange,
     "prepare_meal_plan_change": PrepareMealPlanChange,
     "prepare_target_change": PrepareTargetChange,
+    "prepare_personal_recipe_change": PreparePersonalRecipeChange,
 }

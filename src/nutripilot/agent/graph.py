@@ -366,11 +366,19 @@ async def tool_failure(state: AgentState) -> dict[str, Any]:
     error = state.get("error") or (results[-1].get("error") if results else None) or {}
     code = error.get("code")
     candidates = error.get("details", {}).get("candidates", [])
-    clarification = code in {"MEAL_NAME_AMBIGUOUS", "MEAL_NOT_FOUND"}
-    if code == "MEAL_NAME_AMBIGUOUS":
+    clarification = code in {
+        "MEAL_NAME_AMBIGUOUS",
+        "MEAL_NOT_FOUND",
+        "RECIPE_NAME_AMBIGUOUS",
+        "NOT_FOUND",
+    }
+    if code in {"MEAL_NAME_AMBIGUOUS", "RECIPE_NAME_AMBIGUOUS"}:
         names = [item["name"] for item in candidates if isinstance(item, dict) and "name" in item]
-        message = f"请确认你要查询的是哪一道餐食：{'、'.join(names)}。"
-    elif code == "MEAL_NOT_FOUND":
+        message = (
+            f"请确认你要查询的是哪一道{'私人食谱' if code == 'RECIPE_NAME_AMBIGUOUS' else '餐食'}："
+            f"{'、'.join(names)}。"
+        )
+    elif code in {"MEAL_NOT_FOUND", "NOT_FOUND"}:
         label = "做法" if state.get("intent") == Intent.RECIPE_QUERY.value else "营养"
         message = f"没有找到该菜品的可靠{label}记录，请提供完整菜名后再试。"
     elif code == "RECIPE_NOT_FOUND":

@@ -23,19 +23,21 @@ from nutripilot.application.plan_service import PlanService
 from nutripilot.config import Settings
 from nutripilot.domain.diet import DietError, FoodRef, SubmissionAnchor
 from nutripilot.domain.diet_jobs import ExportRequest
-from nutripilot.domain.diet_records import PlanChangeContent
+from nutripilot.domain.diet_records import PlanChangeContent, ResourceRef
 from nutripilot.domain.execution import ExecutionOwnershipLost
 from nutripilot.infrastructure.background_jobs import BackgroundJobStore
 from nutripilot.infrastructure.chat_tasks import ChatTaskStore
 from nutripilot.infrastructure.diet_backup import replay_deletions, restore_media, snapshot_media
 from nutripilot.infrastructure.diet_deletions import DeletionJournal
 from nutripilot.infrastructure.diet_foods import CatalogDietFoodResolver
+from nutripilot.infrastructure.diet_media import PrivateFiles
 from nutripilot.infrastructure.diet_migration import DietMigrationError, migrate_legacy_diet
 from nutripilot.infrastructure.diet_schema import (
     DIET_SCHEMA_V1,
     DIET_SCHEMA_V2,
     DIET_SCHEMA_V3,
     DIET_SCHEMA_V4,
+    DIET_SCHEMA_V5,
 )
 from nutripilot.infrastructure.diet_store import PostgresDietStore, PostgresDietTransaction
 from nutripilot.model_gateway import FakeModelGateway
@@ -92,7 +94,13 @@ async def diet_engine() -> AsyncIterator[AsyncEngine]:
             await connection.execute(
                 text("CREATE TABLE meals(id BIGINT PRIMARY KEY,payload JSONB NOT NULL)")
             )
-            for statement in (*DIET_SCHEMA_V1, *DIET_SCHEMA_V2, *DIET_SCHEMA_V3, *DIET_SCHEMA_V4):
+            for statement in (
+                *DIET_SCHEMA_V1,
+                *DIET_SCHEMA_V2,
+                *DIET_SCHEMA_V3,
+                *DIET_SCHEMA_V4,
+                *DIET_SCHEMA_V5,
+            ):
                 await connection.execute(text(statement))
         yield scoped
     finally:
@@ -902,3 +910,97 @@ async def test_real_journal_failure_rolls_back_purge(diet_engine, tmp_path, monk
         assert await tx.get_log(saved.result_refs[0].uuid)
         assert await tx.get_draft(draft.id)
         assert not await tx.get_tombstone("log", saved.result_refs[0].uuid)
+
+
+async def test_real_personal_recipe_persistence_purge_and_replay(diet_engine, tmp_path) -> None:
+    from tests.unit.test_diet_media import image_bytes
+
+    from nutripilot.application.personal_recipe_service import (
+        PersonalRecipeMutation,
+        PersonalRecipeService,
+    )
+    from nutripilot.domain.diet_jobs import MediaAsset
+    from nutripilot.domain.personal_recipes import PersonalRecipeInput
+
+    journal = DeletionJournal(tmp_path / "journal")
+    media = PrivateFiles(tmp_path / "media")
+    store = PostgresDietStore(diet_engine, journal)
+    catalog = FoodCatalog(sources=[], ingredients=[], recipes=[])
+    foods = CatalogDietFoodResolver(catalog)
+    service = PersonalRecipeService(
+        store, foods, default_timezone="Asia/Shanghai", clock=lambda: NOW
+    )
+
+    content = image_bytes()
+    asset = MediaAsset(
+        id=uuid4(),
+        user_id=1,
+        kind="recipe_image",
+        storage_key=media.write(content, "png"),
+        content_sha256="b" * 64,
+        mime="image/png",
+        bytes=len(content),
+        width=16,
+        height=12,
+        state="ready",
+        created_at=NOW,
+        updated_at=NOW,
+        expires_at=NOW + timedelta(hours=24),
+    )
+    async with store.transaction(1, default_timezone="Asia/Shanghai") as tx:
+        await tx.save_media(asset)
+
+    recipe_data = PersonalRecipeInput.model_validate(
+        {
+            "name": "PG私人番茄汤",
+            "meal_types": ["dinner"],
+            "yield_servings": "2",
+            "serving_label": "2碗",
+            "ingredients": [
+                {
+                    "client_item_key": "tom1",
+                    "name": "番茄",
+                    "quantity_text": "200g",
+                    "food": {"kind": "unknown", "name": "番茄"},
+                    "quantity": {"kind": "unknown", "description": "200g"},
+                }
+            ],
+            "steps": [{"instruction": "切块煮沸。"}],
+            "provenance": {"origin": "original", "source_note": "自制"},
+            "media_ids": [str(asset.id)],
+        }
+    )
+    prev = await service.prepare(
+        1, PersonalRecipeMutation(action="create", data=recipe_data), idempotency_key="pg-r1"
+    )
+    saved = await service.confirm(1, prev.id, version=1, approved_hash=prev.content_hash)
+    recipe_id = saved.result_refs[0].uuid
+
+    # Cross-user isolation & media reference check in real PostgreSQL.
+    async with store.transaction(2, default_timezone="Asia/Shanghai") as tx:
+        assert await tx.get_personal_recipe(recipe_id) is None
+    async with store.transaction(1, default_timezone="Asia/Shanghai") as tx:
+        loaded = await tx.get_personal_recipe(recipe_id)
+        assert loaded is not None and loaded.name == "PG私人番茄汤"
+        assert await tx.media_referenced(asset.id)
+        snapshot = await tx.export_snapshot(date(2026, 11, 12), date(2026, 11, 12))
+        assert [row.id for row in snapshot.personal_recipes] == [recipe_id]
+
+    del_prev = await service.prepare(
+        1,
+        PersonalRecipeMutation(action="delete", recipe_id=recipe_id, base_version=1),
+        idempotency_key="pg-r1-del",
+    )
+    await service.confirm(1, del_prev.id, version=1, approved_hash=del_prev.content_hash)
+    async with store.transaction(1, default_timezone="Asia/Shanghai") as tx:
+        expired = await tx.expired_resources(NOW + timedelta(days=7))
+        assert any(ref.kind == "personal_recipe" and ref.uuid == recipe_id for ref in expired)
+        media_ids = await tx.purge_resource(
+            ResourceRef(kind="personal_recipe", id=recipe_id, version=2),
+            NOW + timedelta(days=7),
+        )
+        assert asset.id in media_ids
+        assert not await tx.media_referenced(asset.id)
+        assert await tx.get_personal_recipe(recipe_id) is None
+        assert await tx.get_tombstone("personal_recipe", recipe_id)
+    assert await replay_deletions(store, journal, media) >= 1

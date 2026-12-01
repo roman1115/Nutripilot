@@ -168,7 +168,7 @@ class MediaAsset(DietModel):
     id: UUID
     user_id: Annotated[int, Field(gt=0)]
     version: Version = 1
-    kind: Literal["intake_image", "label_image"]
+    kind: Literal["intake_image", "label_image", "recipe_image"]
     storage_key: str
     content_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     mime: Literal["image/jpeg", "image/png", "image/webp"]

@@ -3,9 +3,11 @@
   "$id": "urn:nutripilot:diet-management:2026-11-11",
   "title": "NutriPilot diet-management tool input contract",
   "description": "Frozen structural input contract. Runtime handlers and semantic validation are tested separately; implementation status is recorded in CURRENT_STATUS.md.",
-  "x-revision": "2026-11-11",
+  "x-revision": "2026-11-30",
   "x-tools": [
     {"name": "search_foods", "arguments": "SearchFoods", "access": "read", "permission": "diet:read"},
+    {"name": "search_personal_recipes", "arguments": "SearchPersonalRecipes", "access": "read", "permission": "diet:read"},
+    {"name": "get_personal_recipe", "arguments": "GetPersonalRecipe", "access": "read", "permission": "diet:read"},
     {"name": "get_meal_plans", "arguments": "GetMealPlans", "access": "read", "permission": "diet:read"},
     {"name": "get_diet_logs", "arguments": "GetDietLogs", "access": "read", "permission": "diet:read"},
     {"name": "get_nutrition_summary", "arguments": "GetNutritionSummary", "access": "read", "permission": "diet:read"},
@@ -15,10 +17,13 @@
     {"name": "prepare_intake_draft", "arguments": "PrepareIntakeDraft", "access": "write", "permission": "diet:draft"},
     {"name": "prepare_diet_log_change", "arguments": "PrepareDietLogChange", "access": "write", "permission": "diet:draft"},
     {"name": "prepare_meal_plan_change", "arguments": "PrepareMealPlanChange", "access": "write", "permission": "diet:draft"},
-    {"name": "prepare_target_change", "arguments": "PrepareTargetChange", "access": "write", "permission": "diet:draft"}
+    {"name": "prepare_target_change", "arguments": "PrepareTargetChange", "access": "write", "permission": "diet:draft"},
+    {"name": "prepare_personal_recipe_change", "arguments": "PreparePersonalRecipeChange", "access": "write", "permission": "diet:draft"}
   ],
   "oneOf": [
     {"$ref": "#/$defs/SearchFoodsCall"},
+    {"$ref": "#/$defs/SearchPersonalRecipesCall"},
+    {"$ref": "#/$defs/GetPersonalRecipeCall"},
     {"$ref": "#/$defs/GetMealPlansCall"},
     {"$ref": "#/$defs/GetDietLogsCall"},
     {"$ref": "#/$defs/GetNutritionSummaryCall"},
@@ -28,7 +33,8 @@
     {"$ref": "#/$defs/PrepareIntakeDraftCall"},
     {"$ref": "#/$defs/PrepareDietLogChangeCall"},
     {"$ref": "#/$defs/PrepareMealPlanChangeCall"},
-    {"$ref": "#/$defs/PrepareTargetChangeCall"}
+    {"$ref": "#/$defs/PrepareTargetChangeCall"},
+    {"$ref": "#/$defs/PreparePersonalRecipeChangeCall"}
   ],
   "$defs": {
     "GetRecommendationContext": {"type": "object", "additionalProperties": false, "properties": {"local_date": {"$ref": "#/$defs/Date"}, "meal_type": {"$ref": "#/$defs/MealType"}}},
@@ -87,6 +93,11 @@
           "type": "object", "additionalProperties": false,
           "required": ["kind", "id", "version"],
           "properties": {"kind": {"const": "personal_food"}, "id": {"$ref": "#/$defs/ID"}, "version": {"$ref": "#/$defs/Version"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "id", "version"],
+          "properties": {"kind": {"const": "personal_recipe"}, "id": {"$ref": "#/$defs/ID"}, "version": {"$ref": "#/$defs/Version"}}
         },
         {
           "type": "object", "additionalProperties": false,
@@ -208,7 +219,7 @@
       "type": "object", "additionalProperties": false, "required": ["query"],
       "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": 200},
-        "food_kind": {"enum": ["any", "ingredient", "recipe", "personal_food"], "default": "any"},
+        "food_kind": {"enum": ["any", "ingredient", "recipe", "personal_food", "personal_recipe"], "default": "any"},
         "food_state": {"$ref": "#/$defs/FoodState"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}
       }
@@ -345,7 +356,160 @@
         }
       ]
     },
+    "MealRole": {"enum": ["complete_meal", "dish", "staple", "soup", "snack"]},
+    "NutrientKey": {"enum": ["calories_kcal", "protein_g", "fat_g", "carbohydrates_g", "fiber_g", "sodium_mg"]},
+    "AllergenFact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "state", "evidence_ref", "explanation"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "state": {"enum": ["known_present", "known_absent", "unknown"]},
+        "evidence_ref": {"oneOf": [{"type": "string", "minLength": 1, "maxLength": 120}, {"type": "null"}]},
+        "explanation": {"type": "string", "maxLength": 500}
+      }
+    },
+    "RecipeIngredientFood": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "id", "version"],
+          "properties": {"kind": {"const": "ingredient"}, "id": {"type": "string", "minLength": 1, "maxLength": 120}, "version": {"type": "string", "minLength": 1, "maxLength": 120}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "id", "version"],
+          "properties": {"kind": {"const": "personal_food"}, "id": {"$ref": "#/$defs/ID"}, "version": {"$ref": "#/$defs/Version"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "name"],
+          "properties": {"kind": {"const": "unknown"}, "name": {"type": "string", "minLength": 1, "maxLength": 120}}
+        }
+      ]
+    },
+    "RecipeIngredientQuantity": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "description"],
+          "properties": {"kind": {"const": "unknown"}, "description": {"type": "string", "minLength": 1, "maxLength": 200}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "grams", "food_state"],
+          "properties": {"kind": {"const": "mass"}, "grams": {"$ref": "#/$defs/PositiveDecimal"}, "food_state": {"$ref": "#/$defs/FoodState"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "grams_lower", "grams_upper", "food_state"],
+          "properties": {"kind": {"const": "mass_range"}, "grams_lower": {"$ref": "#/$defs/PositiveDecimal"}, "grams_upper": {"$ref": "#/$defs/PositiveDecimal"}, "food_state": {"$ref": "#/$defs/FoodState"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "count", "serving_evidence_id"],
+          "properties": {"kind": {"const": "servings"}, "count": {"$ref": "#/$defs/PositiveDecimal"}, "serving_evidence_id": {"type": "string", "minLength": 1, "maxLength": 160}}
+        }
+      ]
+    },
+    "PersonalRecipeIngredientInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["client_item_key", "quantity_text", "food", "quantity"],
+      "properties": {
+        "client_item_key": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,32}$"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "quantity_text": {"type": "string", "minLength": 1, "maxLength": 120},
+        "food": {"$ref": "#/$defs/RecipeIngredientFood"},
+        "quantity": {"$ref": "#/$defs/RecipeIngredientQuantity"},
+        "consumed": {"type": "boolean", "default": true},
+        "exclusion_reason": {"type": "string", "maxLength": 500},
+        "optional": {"type": "boolean", "default": false}
+      }
+    },
+    "RecipeStepInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["instruction"],
+      "properties": {
+        "instruction": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "duration_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+        "note": {"type": "string", "maxLength": 500}
+      }
+    },
+    "PersonalRecipeProvenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["origin"],
+      "properties": {
+        "origin": {"enum": ["original", "adapted_catalog", "personal_note"]},
+        "source_recipe_id": {"type": "integer", "minimum": 1000},
+        "source_uri": {"type": "string", "maxLength": 500},
+        "license": {"type": "string", "maxLength": 200},
+        "source_note": {"type": "string", "maxLength": 500, "default": ""}
+      }
+    },
+    "PersonalRecipeInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "meal_types", "ingredients", "steps", "provenance"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "aliases": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "description": {"type": "string", "maxLength": 500, "default": ""},
+        "meal_types": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"$ref": "#/$defs/MealType"}},
+        "meal_role": {"$ref": "#/$defs/MealRole", "default": "dish"},
+        "cuisines": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "tags": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "prep_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+        "yield_servings": {"$ref": "#/$defs/PositiveDecimal"},
+        "serving_label": {"type": "string", "minLength": 1, "maxLength": 120},
+        "yield_cooked_grams": {"$ref": "#/$defs/PositiveDecimal"},
+        "nutrition_mode": {"enum": ["ingredient_calculated", "user_reported"], "default": "ingredient_calculated"},
+        "ingredients": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/PersonalRecipeIngredientInput"}},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/RecipeStepInput"}},
+        "reported_nutrients": {"oneOf": [{"type": "object", "additionalProperties": {"oneOf": [{"$ref": "#/$defs/GoalRange"}, {"type": "null"}]}}, {"type": "null"}]},
+        "allergens": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/AllergenFact"}},
+        "provenance": {"$ref": "#/$defs/PersonalRecipeProvenance"},
+        "media_ids": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ID"}}
+      }
+    },
+    "SearchPersonalRecipes": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 200},
+        "meal_type": {"$ref": "#/$defs/MealType"},
+        "meal_role": {"$ref": "#/$defs/MealRole"},
+        "required_ingredients": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "excluded_allergens": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "excluded_ingredients": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 120}},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}
+      }
+    },
+    "GetPersonalRecipe": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "recipe_id": {"$ref": "#/$defs/ID"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 120}
+      }
+    },
+    "PreparePersonalRecipeChange": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "data", "evidence"],
+          "properties": {"action": {"const": "create"}, "data": {"$ref": "#/$defs/PersonalRecipeInput"}, "evidence": {"$ref": "#/$defs/EvidenceList"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "recipe_id", "base_version", "data", "evidence"],
+          "properties": {"action": {"const": "update"}, "recipe_id": {"$ref": "#/$defs/ID"}, "base_version": {"$ref": "#/$defs/Version"}, "data": {"$ref": "#/$defs/PersonalRecipeInput"}, "evidence": {"$ref": "#/$defs/EvidenceList"}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "recipe_id", "base_version", "evidence"],
+          "properties": {"action": {"enum": ["delete", "restore"]}, "recipe_id": {"$ref": "#/$defs/ID"}, "base_version": {"$ref": "#/$defs/Version"}, "evidence": {"$ref": "#/$defs/EvidenceList"}}
+        }
+      ]
+    },
     "SearchFoodsCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "search_foods"}, "arguments": {"$ref": "#/$defs/SearchFoods"}}},
+    "SearchPersonalRecipesCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "search_personal_recipes"}, "arguments": {"$ref": "#/$defs/SearchPersonalRecipes"}}},
+    "GetPersonalRecipeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "get_personal_recipe"}, "arguments": {"$ref": "#/$defs/GetPersonalRecipe"}}},
     "GetMealPlansCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "get_meal_plans"}, "arguments": {"$ref": "#/$defs/GetMealPlans"}}},
     "GetDietLogsCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "get_diet_logs"}, "arguments": {"$ref": "#/$defs/GetDietLogs"}}},
     "GetNutritionSummaryCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "get_nutrition_summary"}, "arguments": {"$ref": "#/$defs/GetNutritionSummary"}}},
@@ -354,6 +518,7 @@
     "PrepareIntakeDraftCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_intake_draft"}, "arguments": {"$ref": "#/$defs/PrepareIntakeDraft"}}},
     "PrepareDietLogChangeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_diet_log_change"}, "arguments": {"$ref": "#/$defs/PrepareDietLogChange"}}},
     "PrepareMealPlanChangeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_meal_plan_change"}, "arguments": {"$ref": "#/$defs/PrepareMealPlanChange"}}},
-    "PrepareTargetChangeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_target_change"}, "arguments": {"$ref": "#/$defs/PrepareTargetChange"}}}
+    "PrepareTargetChangeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_target_change"}, "arguments": {"$ref": "#/$defs/PrepareTargetChange"}}},
+    "PreparePersonalRecipeChangeCall": {"type": "object", "additionalProperties": false, "required": ["tool", "arguments"], "properties": {"tool": {"const": "prepare_personal_recipe_change"}, "arguments": {"$ref": "#/$defs/PreparePersonalRecipeChange"}}}
   }
 }

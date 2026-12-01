@@ -194,6 +194,8 @@ class ChatService:
                 "target_set": "确认设置",
                 "target_correct": "确认设置",
                 "target_stop": "确认停用",
+                "personal_recipe_delete": "确认删除",
+                "personal_recipe_restore": "确认恢复",
             }.get(operation, "确认保存")
             if message.strip() != expected:
                 raise InvalidConfirmationStateError(f"当前操作请核对预览后回复“{expected}”。")
@@ -355,7 +357,14 @@ class ChatService:
                     size += result_size
             state["conversation_evidence"] = bounded
             state["previous_candidate_ids"] = (
-                sorted({item["meal_id"] for option in options for item in option["items"]})
+                sorted(
+                    {
+                        item["meal_id"]
+                        for option in options
+                        for item in option["items"]
+                        if item.get("meal_id") is not None
+                    }
+                )
                 if options else list(previous.get("candidate_ids", []))
             )
             if previous.get("intent") == Intent.MEAL_PLAN.value and any(
@@ -408,6 +417,9 @@ class ChatService:
                     )
             if previous.get("phase") == Phase.CLARIFY.value:
                 state["clarification_intent"] = previous.get("intent")
+                pending_recipe = previous.get("pending_recipe_clarification")
+                if isinstance(pending_recipe, dict) and pending_recipe:
+                    state["pending_recipe_clarification"] = pending_recipe
         return state, config
 
     async def confirm(

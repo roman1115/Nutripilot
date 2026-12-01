@@ -14,6 +14,7 @@ from nutripilot.application.diet_queries import DietQueryService
 from nutripilot.application.diet_service import DietService
 from nutripilot.application.intake_service import IntakeService
 from nutripilot.application.personal_food_service import PersonalFoodService
+from nutripilot.application.personal_recipe_service import PersonalRecipeService
 from nutripilot.application.plan_service import PlanService
 from nutripilot.domain.diet import (
     DRAFT_LIFETIME,
@@ -31,6 +32,7 @@ from nutripilot.domain.diet_records import (
     IntakeDraft,
     OperationReceipt,
     PersonalFoodChangeContent,
+    PersonalRecipeChangeContent,
     PlanChangeContent,
     PurgeChangeContent,
     ResourceRef,
@@ -65,6 +67,9 @@ class DietManagement:
         self.plans = PlanService(store, foods, default_timezone=default_timezone, clock=self.clock)
         self.personal_foods = PersonalFoodService(
             store, default_timezone=default_timezone, clock=self.clock
+        )
+        self.personal_recipes = PersonalRecipeService(
+            store, foods, default_timezone=default_timezone, clock=self.clock
         )
         self.queries = DietQueryService(
             store,
@@ -110,6 +115,10 @@ class DietManagement:
             )
         if isinstance(preview.content, PersonalFoodChangeContent):
             return await self.personal_foods.confirm(
+                user_id, preview_id, version=version, approved_hash=approved_hash
+            )
+        if isinstance(preview.content, PersonalRecipeChangeContent):
+            return await self.personal_recipes.confirm(
                 user_id, preview_id, version=version, approved_hash=approved_hash
             )
         if isinstance(preview.content, DayStatusChangeContent):

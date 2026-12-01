@@ -117,6 +117,7 @@ class OutputGuard:
         allowed_meal_ids: set[int],
         forbidden_meal_ids: set[int] | None = None,
         dietary_exclusions: list[str] | None = None,
+        forbid_allergen_free_claim: bool = False,
     ) -> tuple[FinalResponse, list[str]]:
         flags: list[str] = []
         forbidden_meal_ids = forbidden_meal_ids or set()
@@ -149,6 +150,15 @@ class OutputGuard:
             return FinalResponse(
                 status="blocked",
                 message="这段回答包含与已记录过敏或忌口冲突的食材，已停止展示，请勿照做。",
+            ), flags
+        if forbid_allergen_free_claim and re.search(
+            r"(?:不含|没有|无)(?:任何|常见|已知)?过敏原", prose
+        ):
+            flags.append("ALLERGEN_ABSENCE_NOT_VERIFIED")
+            return FinalResponse(
+                status="blocked",
+                message="未核验配料不能保证不含过敏原，请仔细核对实际配料及交叉接触风险。",
+                warnings=list(response.warnings),
             ), flags
         warnings = list(response.warnings)
         if safety_items_removed:

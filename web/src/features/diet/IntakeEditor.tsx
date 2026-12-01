@@ -2,15 +2,27 @@ import { useEffect, useRef, useState } from "react";
 import { Plus, Search, Trash2, X, Eye, LoaderCircle, Split, ScanText } from "lucide-react";
 import { ErrorNotice } from "../../components/Common";
 import { dietGet, dietWrite } from "./api";
-import { evidence, meals } from "./types";
+import { evidence, foodKindLabel, meals } from "./types";
 import { ParseJobStatus } from "./ParseIntake";
 import { PrivateImages } from "./PrivateImages";
-import type { DietLog, Draft, Entry, FoodHit, FoodRef, MealType, Page, PlanParent, PlannedMeal, Preview, ProposedItem, Quantity } from "./types";
+import type { DietLog, Draft, Entry, FoodHit, FoodRef, MealType, Page, PlanParent, PlannedMeal, PresetRecipeSelection, Preview, ProposedItem, Quantity } from "./types";
 
 interface EditableItem { key: string; name: string; food: FoodRef; quantity: Quantity; note: string; existingId?: string; servingEvidence?: string }
 function emptyItem(): EditableItem { return { key: `f${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`, name: "", food: { kind: "unknown", name: "" }, quantity: { kind: "unknown", description: "未提供份量" }, note: "" }; }
+function presetItem(preset: PresetRecipeSelection): EditableItem {
+  return {
+    key: `f${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`,
+    name: preset.name,
+    food: { kind: "personal_recipe", id: preset.id, version: preset.version },
+    quantity: preset.serving_evidence_id
+      ? { kind: "servings", count: "1", serving_evidence_id: preset.serving_evidence_id }
+      : { kind: "recipe_fraction", batch_multiplier: "1", share: "0.5" },
+    note: "",
+    servingEvidence: preset.serving_evidence_id || undefined,
+  };
+}
 
-export function IntakeEditor({ date, initial: initialDraft, record, plan, sourcePlan, onClose, onPreview, onSplit, onLabel }: { date: string; initial?: Draft; record?: DietLog; plan?: { parent: PlanParent; meal?: PlannedMeal }; sourcePlan?: { meal: PlannedMeal; recordAgain: boolean }; onClose: () => void; onPreview: (preview: Draft | Preview) => void; onSplit?: () => void; onLabel?: (draft: Draft) => void }) {
+export function IntakeEditor({ date, initial: initialDraft, record, plan, sourcePlan, presetRecipe, onClose, onPreview, onSplit, onLabel }: { date: string; initial?: Draft; record?: DietLog; plan?: { parent: PlanParent; meal?: PlannedMeal }; sourcePlan?: { meal: PlannedMeal; recordAgain: boolean }; presetRecipe?: PresetRecipeSelection; onClose: () => void; onPreview: (preview: Draft | Preview) => void; onSplit?: () => void; onLabel?: (draft: Draft) => void }) {
   const [initial, setInitial] = useState(initialDraft);
   const dialog = useRef<HTMLDialogElement>(null);
   const plannedMeal = plan?.meal || sourcePlan?.meal;
@@ -23,7 +35,7 @@ export function IntakeEditor({ date, initial: initialDraft, record, plan, source
   const [actuality, setActuality] = useState<Entry["actuality"]>(initial?.content.entry.actuality || "actual");
   const [subject, setSubject] = useState<Entry["subject"]>(initial?.content.entry.subject || "self");
   const [unlocks, setUnlocks] = useState<string[]>([]);
-  const [items, setItems] = useState<EditableItem[]>(() => (initial?.content.items.length ? initial.content.items : record?.items || plannedMeal?.items)?.map((item) => ({ key: item.client_item_key, name: item.name_snapshot, food: item.food_ref, quantity: item.quantity, note: item.note || "", existingId: sourcePlan ? undefined : item.id })) || [emptyItem()]);
+  const [items, setItems] = useState<EditableItem[]>(() => (initial?.content.items.length ? initial.content.items : record?.items || plannedMeal?.items)?.map((item) => ({ key: item.client_item_key, name: item.name_snapshot, food: item.food_ref, quantity: item.quantity, note: item.note || "", existingId: sourcePlan ? undefined : item.id, servingEvidence: item.quantity.kind === "servings" ? item.quantity.serving_evidence_id : undefined })) || (presetRecipe ? [presetItem(presetRecipe)] : [emptyItem()]));
   const [staged, setStaged] = useState<Entry[]>([]);
   const [planTitle, setPlanTitle] = useState(plan?.parent.kind === "new" ? plan.parent.title : "");
   const [matches, setMatches] = useState<{ key: string; foods: FoodHit[] } | null>(null);
@@ -94,8 +106,19 @@ export function IntakeEditor({ date, initial: initialDraft, record, plan, source
       {initial && <div className="diet-form-grid"><label className="field"><span>主体</span><select value={subject} onChange={(event) => { setSubject(event.target.value as Entry["subject"]); submitKey.current = crypto.randomUUID(); }}><option value="unknown">待确认</option><option value="self">本人</option><option value="third_party">其他人</option></select></label><label className="field"><span>实际发生情况</span><select value={actuality} onChange={(event) => { setActuality(event.target.value as Entry["actuality"]); submitKey.current = crypto.randomUUID(); }}><option value="unknown">待确认</option><option value="actual">已食用</option><option value="planned">计划食用</option><option value="hypothetical">假设</option></select></label></div>}
       {initial && initial.content.field_locks.length > 0 && <fieldset><legend>人工字段锁</legend>{initial.content.field_locks.map((field) => <label key={field}><input type="checkbox" checked={unlocks.includes(field)} onChange={(event) => { setUnlocks((values) => event.target.checked ? [...values, field] : values.filter((value) => value !== field)); submitKey.current = crypto.randomUUID(); }} />解锁 {field}</label>)}</fieldset>}
       {items.map((item, index) => <fieldset key={item.key} className="diet-item-fields"><legend>食物 {index + 1}</legend><div className="diet-food-row"><label className="field"><span>名称</span><input value={item.name} maxLength={120} required onChange={(event) => update(item.key, { name: event.target.value, food: { kind: "unknown", name: event.target.value } })} /></label><button type="button" className="icon-button" disabled={busy || !item.name.trim()} title="匹配食品资料" aria-label={`匹配食物${index + 1}资料`} onClick={() => void search(item)}><Search size={18} /></button><button type="button" className="icon-button" disabled={busy || items.length === 1} title="移除食物" aria-label={`移除食物${index + 1}`} onClick={() => { setItems((current) => current.filter((value) => value.key !== item.key)); submitKey.current = crypto.randomUUID(); }}><Trash2 size={18} /></button></div>
-        <small className="muted">{initial?.content.items.find((value) => value.client_item_key === item.key && JSON.stringify(value.food_ref) === JSON.stringify(item.food))?.evidence_snapshot?.source_kind === "model_estimate" ? "模型估算，非实测数据" : item.food.kind === "unknown" ? "未匹配资料，营养保持未知" : "已匹配版本化资料"}</small>
-        {matches?.key === item.key && <div className="diet-food-results">{matches.foods.length ? matches.foods.map((hit) => <button type="button" key={JSON.stringify(hit.food_ref)} onClick={() => { update(item.key, { name: hit.name, food: hit.food_ref, servingEvidence: hit.serving_evidence_id || undefined }); setMatches(null); }}><strong>{hit.name}</strong><small>{hit.food_state === "unknown" ? "生熟未知" : hit.food_state} · {hit.basis === "recipe_batch" ? "整批菜谱" : hit.basis === "per_100g" ? "每100克" : "每份"}</small></button>) : <p>未找到匹配资料</p>}</div>}
+        <small className="muted">{initial?.content.items.find((value) => value.client_item_key === item.key && JSON.stringify(value.food_ref) === JSON.stringify(item.food))?.evidence_snapshot?.source_kind === "model_estimate" ? "模型估算，非实测数据" : item.food.kind === "personal_recipe" ? `私人食谱 v${item.food.version}` : item.food.kind === "unknown" ? "未匹配资料，营养保持未知" : "已匹配版本化资料"}</small>
+        {matches?.key === item.key && <div className="diet-food-results">{matches.foods.length ? matches.foods.map((hit) => <button type="button" key={JSON.stringify(hit.food_ref)} onClick={() => {
+          let nextQuantity = item.quantity;
+          if (hit.food_ref.kind === "personal_recipe" || hit.food_ref.kind === "recipe") {
+            if (hit.serving_evidence_id) {
+              nextQuantity = { kind: "servings", count: "1", serving_evidence_id: hit.serving_evidence_id };
+            } else if (nextQuantity.kind === "mass" || nextQuantity.kind === "mass_range") {
+              nextQuantity = { kind: "recipe_fraction", batch_multiplier: "1", share: "0.5" };
+            }
+          }
+          update(item.key, { name: hit.name, food: hit.food_ref, quantity: nextQuantity, servingEvidence: hit.serving_evidence_id || undefined });
+          setMatches(null);
+        }}><strong>{hit.name} · {foodKindLabel[hit.food_ref.kind]}</strong><small>{hit.food_state === "unknown" ? "生熟未知" : hit.food_state} · {hit.basis === "recipe_batch" ? "整批菜谱" : hit.basis === "per_100g" ? "每100克" : "每份"}</small></button>) : <p>未找到匹配资料</p>}</div>}
         <QuantityFields item={item} onChange={(quantity) => update(item.key, { quantity })} />
         <label className="field"><span>食物备注</span><input value={item.note} maxLength={500} onChange={(event) => update(item.key, { note: event.target.value })} /></label>
       </fieldset>)}
@@ -122,7 +145,7 @@ function QuantityFields({ item, onChange }: { item: EditableItem; onChange: (qua
     else onChange({ kind: "unknown", description: "未提供份量" });
   };
   const numberInput = (label: string, field: string, current: string) => <label className="field" key={field}><span>{label}</span><input inputMode="decimal" type="text" pattern="(0|[1-9][0-9]*)(\.[0-9]{1,6})?" required value={current} onChange={(event) => onChange({ ...value, [field]: event.target.value } as Quantity)} /></label>;
-  return <div className="diet-form-grid"><label className="field"><span>份量口径</span><select value={value.kind} onChange={(event) => setKind(event.target.value)}><option value="unknown">未知份量</option><option value="mass">克重</option><option value="mass_range">克重区间</option>{item.food.kind === "recipe" && <><option value="recipe_fraction">整批占比</option><option value="cooked_mass">熟重分摊</option></>}{(value.kind === "servings" || item.servingEvidence) && <option value="servings">有依据的份数</option>}</select></label>
+  return <div className="diet-form-grid"><label className="field"><span>份量口径</span><select value={value.kind} onChange={(event) => setKind(event.target.value)}><option value="unknown">未知份量</option>{item.food.kind !== "personal_recipe" && <><option value="mass">克重</option><option value="mass_range">克重区间</option></>}{(item.food.kind === "recipe" || item.food.kind === "personal_recipe") && <><option value="recipe_fraction">整批占比</option><option value="cooked_mass">熟重分摊</option></>}{(value.kind === "servings" || item.servingEvidence) && <option value="servings">有依据的份数</option>}</select></label>
     {value.kind === "unknown" && <label className="field"><span>原始份量描述</span><input value={value.description} required maxLength={200} onChange={(event) => onChange({ ...value, description: event.target.value })} /></label>}
     {(value.kind === "mass" || value.kind === "mass_range") && <><label className="field"><span>生熟状态</span><select value={value.food_state} onChange={(event) => onChange({ ...value, food_state: event.target.value })}><option value="unknown">未知</option><option value="raw">生重</option><option value="cooked">熟重</option><option value="as_sold">销售状态</option></select></label>{value.kind === "mass" ? numberInput("克重 (g)", "grams", value.grams) : <>{numberInput("下限 (g)", "grams_lower", value.grams_lower)}{numberInput("上限 (g)", "grams_upper", value.grams_upper)}</>}</>}
     {(value.kind === "recipe_fraction" || value.kind === "cooked_mass") && numberInput("烹饪批量倍数", "batch_multiplier", value.batch_multiplier)}

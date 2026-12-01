@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, FileArchive, LoaderCircle, RefreshCw, Trash2, X } from "lucide-react";
 import { ErrorNotice, LoadingState } from "../../components/Common";
 import { privateResponse } from "../../lib/api";
-import { dietGet, dietWrite, loadLogs, loadPersonalFoods, loadPlanLibrary } from "./api";
-import type { DietJob, DietLog, DietPlan, Page, PersonalFood, Target } from "./types";
+import { dietGet, dietWrite, loadLogs, loadPersonalFoods, loadPersonalRecipes, loadPlanLibrary } from "./api";
+import type { DietJob, DietLog, DietPlan, Page, PersonalFood, PersonalRecipeSummary, Target } from "./types";
 
 interface PurgePreview { id: string; version: number; content_hash: string; content: { history_notice: string; impact_notices?: string[]; refs: { id: string; kind: string }[]; related_thread_ids: string[] } }
 
@@ -13,11 +13,13 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
   const [cursor, setCursor] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [foods, setFoods] = useState<PersonalFood[]>([]);
+  const [recipes, setRecipes] = useState<PersonalRecipeSummary[]>([]);
   const [plans, setPlans] = useState<DietPlan[]>([]);
   const [targets, setTargets] = useState<Target[]>([]);
   const [foodCursor, setFoodCursor] = useState<string | null>(null);
+  const [recipeCursor, setRecipeCursor] = useState<string | null>(null);
   const [planCursor, setPlanCursor] = useState<string | null>(null);
-  const [otherSelected, setOtherSelected] = useState<{ food_ids: string[]; plan_ids: string[]; target_ids: string[] }>({ food_ids: [], plan_ids: [], target_ids: [] });
+  const [otherSelected, setOtherSelected] = useState<{ food_ids: string[]; recipe_ids: string[]; plan_ids: string[]; target_ids: string[] }>({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] });
   const [media, setMedia] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -31,21 +33,23 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     const generation = ++refreshGeneration.current;
     setLoading(true);
     try {
-      const [logs, foodPage, planPage, targetPage] = await Promise.all([
+      const [logs, foodPage, recipePage, planPage, targetPage] = await Promise.all([
         loadLogs(`/logs?start_date=${start}&end_date=${end}&include_deleted=true`),
         loadPersonalFoods("/personal-foods?include_deleted=true"),
+        loadPersonalRecipes("/personal-recipes?include_deleted=true"),
         loadPlanLibrary(`/plan-library?start_date=${start}&end_date=${end}&include_deleted=true`),
         dietGet<Page<{ target: Target }>>(`/targets?start_date=${start}&end_date=${end}`),
       ]);
       if (generation !== refreshGeneration.current) return;
       setRecords(logs.items.filter((log) => log.deleted_at)); setCursor(logs.next_cursor);
       setFoods(foodPage.items.filter((food) => food.deleted_at)); setFoodCursor(foodPage.next_cursor);
+      setRecipes(recipePage.items.filter((recipe) => recipe.deleted_at)); setRecipeCursor(recipePage.next_cursor);
       setPlans(planPage.items.filter((plan) => plan.deleted_at)); setPlanCursor(planPage.next_cursor);
       setTargets(targetPage.items.map((period) => period.target));
     } catch (caught) { if (generation === refreshGeneration.current) throw caught; }
     finally { if (generation === refreshGeneration.current) setLoading(false); }
   }, [start, end]);
-  useEffect(() => { setSelected([]); setOtherSelected({ food_ids: [], plan_ids: [], target_ids: [] }); }, [start, end]);
+  useEffect(() => { setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] }); }, [start, end]);
   useEffect(() => { if (online && start && end) void refresh().catch((caught) => setError(String(caught))); return () => { refreshGeneration.current += 1; }; }, [online, start, end, refresh]);
   useEffect(() => {
     let active = true;
@@ -70,11 +74,12 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const choice = (kind: keyof typeof otherSelected, id: string, label: string) => <label className="diet-trash-row" key={id}><input type="checkbox" checked={otherSelected[kind].includes(id)} onChange={(event) => setOtherSelected((values) => ({ ...values, [kind]: event.target.checked ? [...values[kind], id] : values[kind].filter((value) => value !== id) }))} /><span>{label}</span></label>;
-  const count = selected.length + otherSelected.food_ids.length + otherSelected.plan_ids.length + otherSelected.target_ids.length;
+  const count = selected.length + otherSelected.food_ids.length + otherSelected.recipe_ids.length + otherSelected.plan_ids.length + otherSelected.target_ids.length;
   return <section className="diet-data-management" aria-label="数据管理" aria-busy={loading}>
     <div className="diet-section-heading"><h2>数据管理</h2><button className="icon-button" title="刷新数据管理" aria-label="刷新数据管理" disabled={busy || loading || !online} onClick={() => void act(refresh)}><RefreshCw size={17} /></button></div>
     {loading && <LoadingState label="正在读取数据管理" />}{error && <ErrorNotice message={error} />}{message && <p role="status">{message}</p>}
     <h3>导出饮食数据</h3>
+    <p className="muted">导出范围包含饮食记录、周餐单、营养目标、个人食物与私人食谱（含私有成品图）。</p>
     <form onSubmit={(event) => { event.preventDefault(); void act(async () => {
       const job = await dietWrite<DietJob>("/exports", { start_date: exportStart, end_date: exportEnd, include_media: media });
       setJobs((values) => [job, ...values.filter((value) => value.id !== job.id)]); setMessage("导出任务已提交。");
@@ -96,6 +101,10 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     {!loading && !foods.length && <p className="muted">{foodCursor ? "当前已加载页面没有已删除食物，尚有食物未读取。" : "没有已删除个人食物。"}</p>}
     {foods.map((food) => choice("food_ids", food.id, food.name))}
     {foodCursor && <button className="button button-secondary" disabled={busy || !online} onClick={() => void act(async () => { const page = await loadPersonalFoods(`/personal-foods?include_deleted=true&cursor=${encodeURIComponent(foodCursor)}`); setFoods((values) => [...values, ...page.items.filter((food) => food.deleted_at)]); setFoodCursor(page.next_cursor); })}>更多回收站食物</button>}
+    <h3>私人食谱回收站</h3>
+    {!loading && !recipes.length && <p className="muted">{recipeCursor ? "当前已加载页面没有已删除私人食谱，尚有食谱未读取。" : "没有已删除私人食谱。"}</p>}
+    {recipes.map((recipe) => choice("recipe_ids", recipe.id, `${recipe.name}（v${recipe.version}）`))}
+    {recipeCursor && <button className="button button-secondary" disabled={busy || !online} onClick={() => void act(async () => { const page = await loadPersonalRecipes(`/personal-recipes?include_deleted=true&cursor=${encodeURIComponent(recipeCursor)}`); setRecipes((values) => [...values, ...page.items.filter((recipe) => recipe.deleted_at)]); setRecipeCursor(page.next_cursor); })}>更多回收站食谱</button>}
     <h3>归档餐单</h3>
     {!loading && !plans.length && <p className="muted">{planCursor ? "当前已加载页面没有归档餐单，尚有餐单未读取。" : "此范围没有归档餐单。"}</p>}
     {plans.map((plan) => choice("plan_ids", plan.id, `${plan.start_date} · ${plan.title}`))}
@@ -105,7 +114,7 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     {!targets.length && <p className="muted">此范围没有目标生效点。</p>}
     {targets.map((target) => choice("target_ids", target.id, `${target.effective_date} · 目标版本 ${target.version}`))}
     <div className="modal-actions"><button className="button button-secondary" disabled={busy || !online || !count} onClick={() => void act(async () => setPreview(await dietWrite<PurgePreview>("/purge/previews", { record_ids: selected, ...otherSelected })))}><Trash2 size={16} />核对永久清除（{count}）</button></div>
-    {preview && <PurgeDialog preview={preview} online={online} onClose={() => setPreview(null)} onSaved={() => { setPreview(null); setSelected([]); setOtherSelected({ food_ids: [], plan_ids: [], target_ids: [] }); setMessage("所选数据已永久清除，文件清理任务已提交。"); onChanged(); void act(refresh); }} />}
+    {preview && <PurgeDialog preview={preview} online={online} onClose={() => setPreview(null)} onSaved={() => { setPreview(null); setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] }); setMessage("所选数据已永久清除，文件清理任务已提交。"); onChanged(); void act(refresh); }} />}
   </section>;
 }
 

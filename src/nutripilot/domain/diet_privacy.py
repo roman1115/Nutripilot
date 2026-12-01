@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field
 
 from nutripilot.domain.diet import DietModel
 from nutripilot.domain.diet_records import (
@@ -13,6 +13,7 @@ from nutripilot.domain.diet_records import (
     PersonalFood,
     PlannedMeal,
 )
+from nutripilot.domain.personal_recipes import PersonalRecipe
 
 
 class DietExportSnapshot(DietModel):
@@ -25,12 +26,20 @@ class DietExportSnapshot(DietModel):
     planned_meals: list[PlannedMeal]
     targets: list[NutritionTarget]
     personal_foods: list[PersonalFood]
+    personal_recipes: list[PersonalRecipe] = Field(default_factory=list)
 
 
 class PurgeTombstone(DietModel):
     user_id: int
     entity_type: Literal[
-        "log", "draft", "preview", "plan", "planned_meal", "personal_food", "target"
+        "log",
+        "draft",
+        "preview",
+        "plan",
+        "planned_meal",
+        "personal_food",
+        "personal_recipe",
+        "target",
     ]
     entity_id: str
     version: int

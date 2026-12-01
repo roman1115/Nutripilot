@@ -45,8 +45,15 @@ from nutripilot.domain.diet import (
     content_hash,
     resolve_occurred_at,
 )
+from nutripilot.domain.diet import (
+    AllergenFact as AllergenFact,
+)
+from nutripilot.domain.diet import (
+    VersionedDietResource as VersionedDietResource,
+)
 from nutripilot.domain.diet_images import ImageEstimation
 from nutripilot.domain.diet_labels import ParsedLabel
+from nutripilot.domain.personal_recipes import PersonalRecipe
 
 
 class ResourceRef(DietModel):
@@ -56,6 +63,7 @@ class ResourceRef(DietModel):
         "planned_meal",
         "target",
         "personal_food",
+        "personal_recipe",
         "draft",
         "preview",
         "day_status",
@@ -132,20 +140,6 @@ class DietItem(DietModel):
             raise ValueError("Unsupported nutrition calculation version.")
         if self.nutrition_snapshot != calculate_nutrition(self.quantity, self.evidence_snapshot):
             raise ValueError("Item nutrition must match its frozen quantity and evidence.")
-        return self
-
-
-class VersionedDietResource(DietModel):
-    id: UUID
-    user_id: Annotated[int, Field(strict=True, gt=0)]
-    version: Version = 1
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
-
-    @model_validator(mode="after")
-    def timestamps_ordered(self) -> Self:
-        if self.updated_at < self.created_at:
-            raise ValueError("updated_at must not precede created_at.")
         return self
 
 
@@ -243,19 +237,6 @@ class DietPlan(DietModel):
     def ordered_timestamps(self) -> Self:
         if self.updated_at < self.created_at:
             raise ValueError("Plan update cannot precede creation.")
-        return self
-
-
-class AllergenFact(DietModel):
-    name: ShortText
-    state: Literal["known_present", "known_absent", "unknown"]
-    evidence_ref: ShortText | None
-    explanation: Note
-
-    @model_validator(mode="after")
-    def evidence_required(self) -> Self:
-        if self.state != "unknown" and not self.evidence_ref:
-            raise ValueError("Known allergen facts require evidence.")
         return self
 
 
@@ -460,7 +441,13 @@ class DietDayDeclaration(DietModel):
 
 
 DietRevisionResource = (
-    DietLog | NutritionTarget | PlannedMeal | DietPlan | PersonalFood | DietDayDeclaration
+    DietLog
+    | NutritionTarget
+    | PlannedMeal
+    | DietPlan
+    | PersonalFood
+    | PersonalRecipe
+    | DietDayDeclaration
 )
 
 
@@ -580,6 +567,29 @@ class PersonalFoodChangeContent(DietModel):
         return self
 
 
+class PersonalRecipeChangeContent(DietModel):
+    operation: Literal[
+        "personal_recipe_create",
+        "personal_recipe_update",
+        "personal_recipe_delete",
+        "personal_recipe_restore",
+    ]
+    before: PersonalRecipe | None
+    after: PersonalRecipe
+    base_refs: list[ResourceRef]
+    calculation_version: str = CALCULATION_VERSION
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if self.before is not None and (
+            self.before.id != self.after.id
+            or self.before.user_id != self.after.user_id
+            or self.after.version != self.before.version + 1
+        ):
+            raise ValueError("A recipe change must preserve identity and advance its version once.")
+        return self
+
+
 class DayStatusChangeContent(DietModel):
     operation: Literal["day_status_set"]
     before: DietDayDeclaration
@@ -619,6 +629,7 @@ ChangePayload = Annotated[
     ChangeContent
     | PlanChangeContent
     | PersonalFoodChangeContent
+    | PersonalRecipeChangeContent
     | DayStatusChangeContent
     | PurgeChangeContent,
     Field(discriminator="operation"),

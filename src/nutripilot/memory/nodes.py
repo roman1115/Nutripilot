@@ -79,9 +79,10 @@ def displayed_meals(response: dict[str, Any]) -> list[dict[str, Any]]:
     seen = {item["meal_id"] for item in meals}
     for option in response.get("personal_meal_options", []):
         for item in option["items"]:
-            if item["meal_id"] not in seen:
-                seen.add(item["meal_id"])
-                meals.append({"meal_id": item["meal_id"], "name": item["name"]})
+            meal_id = item.get("meal_id")
+            if meal_id is not None and meal_id not in seen:
+                seen.add(meal_id)
+                meals.append({"meal_id": meal_id, "name": item["name"]})
     return meals
 
 

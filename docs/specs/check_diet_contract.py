@@ -16,10 +16,10 @@ def main() -> None:
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema, format_checker=FormatChecker())
     tools = schema["x-tools"]
-    assert len(tools) == 10
-    assert len({tool["name"] for tool in tools}) == 10
-    assert sum(tool["access"] == "read" for tool in tools) == 6
-    assert sum(tool["access"] == "write" for tool in tools) == 4
+    assert len(tools) == 14
+    assert len({tool["name"] for tool in tools}) == 14
+    assert sum(tool["access"] == "read" for tool in tools) == 9
+    assert sum(tool["access"] == "write" for tool in tools) == 5
 
     resolved: dict[str, dict] = {}
     positive = negative = semantic = 0
@@ -62,8 +62,9 @@ def main() -> None:
         "prepare_diet_log_change": {"correct", "delete", "restore"},
         "prepare_meal_plan_change": {"create", "update", "delete", "copy"},
         "prepare_target_change": {"set", "correct", "stop"},
+        "prepare_personal_recipe_change": {"create", "update", "delete", "restore"},
     }
-    print(f"Schema checks passed: {positive} accepted, {negative} rejected; 10 tools, 13 actions.")
+    print(f"Schema checks passed: {positive} accepted, {negative} rejected; 14 tools, 17 actions.")
     print(f"Semantic-only examples documented: {semantic}; runtime validation NOT checked.")
 
 

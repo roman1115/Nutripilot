@@ -19,6 +19,7 @@ from nutripilot.domain.diet import (
     NutrientSnapshot,
     NutritionSnapshot,
     PersonalFoodRef,
+    PersonalRecipeRef,
     RecipeFood,
     UnknownFood,
 )
@@ -81,6 +82,13 @@ class CatalogDietFoodResolver:
             if owned.version != food.version:
                 raise DietError("SOURCE_CHANGED", "Personal food has changed.")
             return ResolvedFood(owned.name, owned.evidence)
+        if isinstance(food, PersonalRecipeRef):
+            recipe = await tx.get_personal_recipe(food.id)
+            if recipe is None or recipe.deleted_at is not None:
+                raise DietError("NOT_FOUND", "Personal recipe not found.")
+            if recipe.version != food.version:
+                raise DietError("SOURCE_CHANGED", "Personal recipe has changed.")
+            return ResolvedFood(recipe.name, recipe.evidence)
         item = self._catalog_item(food)
         if self.reference(item).version != food.version:
             raise DietError("SOURCE_CHANGED", "Food reference has changed; select it again.")
@@ -169,6 +177,13 @@ class CatalogDietFoodResolver:
             if owned.version < food.version:
                 raise DietError("SOURCE_CHANGED", "Personal food version is unavailable.")
             return
+        if isinstance(food, PersonalRecipeRef):
+            recipe = await tx.get_personal_recipe(food.id)
+            if recipe is None or recipe.deleted_at is not None:
+                raise DietError("SOURCE_CHANGED", "Personal recipe is no longer available.")
+            if recipe.version < food.version:
+                raise DietError("SOURCE_CHANGED", "Personal recipe version is unavailable.")
+            return
         self._catalog_item(food)
         if isinstance(food, RecipeFood) and self.meals is not None:
             meal = await self.meals.get_meal(food.id)
@@ -192,6 +207,12 @@ class CatalogDietFoodResolver:
                 PersonalFoodRef(kind="personal_food", id=food.id, version=food.version)
                 for food in await tx.list_personal_foods()
                 if query in f"{food.name} {food.brand or ''}".casefold()
+            )
+        if food_kind in ("any", "personal_recipe"):
+            candidates.extend(
+                PersonalRecipeRef(kind="personal_recipe", id=recipe.id, version=recipe.version)
+                for recipe in await tx.list_personal_recipes()
+                if query in " ".join([recipe.name, *recipe.aliases, *recipe.tags]).casefold()
             )
         catalog_items: list[Ingredient | Recipe] = [
             *self.catalog.ingredients,
@@ -229,6 +250,10 @@ class CatalogDietFoodResolver:
                         evidence.serving_evidence_id
                         if evidence.basis_quantity == "per_serving"
                         or evidence.serving_grams is not None
+                        or (
+                            evidence.basis_quantity == "recipe_batch"
+                            and evidence.yield_servings is not None
+                        )
                         else None
                     ),
                 )

@@ -29,6 +29,33 @@ from nutripilot.safety.guards import (
 _RECOMMENDATION_INTENTS = {
     Intent.MEAL_RECOMMENDATION.value, Intent.MEAL_ADJUSTMENT.value, Intent.MEAL_PLAN.value,
 }
+_RECIPE_INGREDIENT_HEAVY_KEYS = frozenset(
+    {"evidence_snapshot", "nutrition_snapshot", "calculation_version"}
+)
+
+
+def _warning_text(warning: Any) -> str | None:
+    if isinstance(warning, str):
+        text = warning.strip()
+        return text or None
+    if isinstance(warning, dict):
+        message = warning.get("message")
+        if isinstance(message, str):
+            text = message.strip()
+            return text or None
+    return None
+
+
+def _clean_warning_list(*sources: Any) -> list[str]:
+    texts: list[str] = []
+    for source in sources:
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            text = _warning_text(item)
+            if text:
+                texts.append(text)
+    return list(dict.fromkeys(texts))
 _DOMAIN_INTENTS = {Intent.FOOD_QUESTION.value, Intent.CONVERSATION.value}
 _NUMBER_UNITS = {
     "calories_kcal": "kcal", "protein_g": "g",
@@ -80,7 +107,7 @@ def answer_evidence(
         ):
             continue
         if state.get("intent") == Intent.RECIPE_QUERY.value and name not in {
-            "get_recipe", "get_user_profile",
+            "get_recipe", "get_personal_recipe", "get_user_profile",
         }:
             continue
         if name == "search_meals" and state.get("intent") == Intent.RECIPE_QUERY.value:
@@ -91,6 +118,42 @@ def answer_evidence(
             continue
         data = result.get("data")
         if isinstance(data, dict):
+            if name == "search_personal_recipes":
+                items = [
+                    {
+                        **item,
+                        "recipe_ref": {
+                            key: val
+                            for key, val in (item.get("recipe_ref") or {}).items()
+                            if key != "id"
+                        },
+                    }
+                    for item in data.get("items", [])
+                    if item.get("recommendation_eligible") or item.get("explicit_match")
+                ]
+                result = {**result, "data": {**data, "items": items}}
+            if name == "get_personal_recipe" and isinstance(data.get("recipe"), dict):
+                recipe_copy = {
+                    key: val
+                    for key, val in data["recipe"].items()
+                    if key not in {"id", "user_id", "media_ids"}
+                }
+                if isinstance(recipe_copy.get("ingredients"), list):
+                    recipe_copy["ingredients"] = [
+                        {k: v for k, v in item.items() if k not in _RECIPE_INGREDIENT_HEAVY_KEYS}
+                        if isinstance(item, dict)
+                        else item
+                        for item in recipe_copy["ingredients"]
+                    ]
+                if not needs_nutrition:
+                    recipe_copy.pop("evidence", None)
+                result = {
+                    **result,
+                    "data": {
+                        **{key: val for key, val in data.items() if key != "scope"},
+                        "recipe": recipe_copy,
+                    },
+                }
             if historical and name == "search_meals" and (targets or displayed):
                 data = {**data, "hits": [
                     meal for meal in data.get("hits", [])
@@ -219,7 +282,8 @@ def _answer_data(value: Any, message: str) -> Any:
 
 def answer_needs_chicken_safety(state: AgentState) -> bool:
     return state.get("intent") == Intent.RECIPE_QUERY.value and any(
-        result.get("tool_name") == "get_recipe" and result.get("status") == "success"
+        result.get("tool_name") in {"get_recipe", "get_personal_recipe"}
+        and result.get("status") == "success"
         and re.search(r"鸡(?!蛋|精)", str((result.get("data") or {}).get("raw_ingredients", "")))
         for result in state.get("tool_results", [])
     )
@@ -241,6 +305,40 @@ def answer_sources(state: AgentState) -> dict[str, Citation]:
             continue
         data = result.get("data")
         if not isinstance(data, dict):
+            continue
+        tool_name = result.get("tool_name")
+        if tool_name == "get_personal_recipe":
+            raw = data.get("citation") or {}
+            recipe = data.get("recipe") or {}
+            source_id = raw.get("source_id") or (
+                f"personal_recipe:{recipe['id']}" if recipe.get("id") else None
+            )
+            if source_id:
+                name_text = recipe.get("name", "私人食谱")
+                version_num = recipe.get("version", 1)
+                sources[str(source_id)] = Citation(
+                    source_id=str(source_id),
+                    title=str(raw.get("title") or f"{name_text}（私人食谱 v{version_num}）"),
+                    source_type="personal_recipe",
+                )
+            continue
+        if tool_name == "search_personal_recipes":
+            for item in data.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                if not (item.get("recommendation_eligible") or item.get("explicit_match")):
+                    continue
+                ref = item.get("recipe_ref") or {}
+                recipe_id = ref.get("id")
+                if recipe_id:
+                    source_id = f"personal_recipe:{recipe_id}"
+                    item_name = item.get("name", "私人食谱")
+                    item_version = ref.get("version", 1)
+                    sources[source_id] = Citation(
+                        source_id=source_id,
+                        title=f"{item_name}（私人食谱 v{item_version}）",
+                        source_type="personal_recipe",
+                    )
             continue
         records = [data, *data.get("hits", [])]
         for record in records:
@@ -450,7 +548,17 @@ def canonical_answer(state: AgentState, draft: RecommendationDraft) -> FinalResp
         *response.warnings, *(state.get("plan_quality") or {}).get("warnings", []),
     ]))
     if state.get("intent") in _RECOMMENDATION_INTENTS and not draft.recommendations and any(
-        result.get("tool_name") == "search_meals" and result.get("status") == "success"
+        result.get("status") == "success"
+        and (
+            result.get("tool_name") == "search_meals"
+            or (
+                result.get("tool_name") == "search_personal_recipes"
+                and any(
+                    item.get("recommendation_eligible") or item.get("explicit_match")
+                    for item in (result.get("data") or {}).get("items", [])
+                )
+            )
+        )
         for result in state.get("tool_results", [])
     ):
         response = response.model_copy(update={"status": "completed"})
@@ -625,6 +733,21 @@ def guard_answer_facts(
         state.get("dietary_constraints", {}).get("excluded_ingredients"),
     )
     if state.get("intent") == Intent.RECIPE_QUERY.value:
+        personal_warnings = _clean_warning_list(
+            *(
+                data.get("warnings", [])
+                for result in state.get("tool_results", [])
+                if (
+                    result.get("tool_name") == "get_personal_recipe"
+                    and result.get("status") == "success"
+                    and isinstance(data := result.get("data"), dict)
+                )
+            )
+        )
+        if personal_warnings:
+            response = response.model_copy(update={
+                "warnings": _clean_warning_list(response.warnings, personal_warnings),
+            })
         conflicts = dietary_prose_conflicts(response.message, exclusions)
         if conflicts:
             response = response.model_copy(update={
@@ -916,10 +1039,13 @@ def prose_issues(
             break
     if re.search(
         r"(?<![A-Za-z0-9_])(?:meal_id\s*[:：=]\s*\d+|(?:meal|recipe):\d+"
+        r"|personal_recipe:[0-9a-f-]+"
+        r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
         r"|half_recipe_estimate|computed_comparisons|nutrition_calculations"
         r"|dietary_constraints|answer_task|available_sources|candidate_ids"
         r"|meal_role|preparation_note|recipe_version_note|raw_ingredients|raw_quantities"
-        r"|allergens?"
+        r"|recipe_id|evidence_snapshot|nutrition_mode|recommendation_eligible"
+        r"|has_unverified_allergens|allergens?"
         r")(?![A-Za-z0-9_])",
         text,
         re.IGNORECASE,
@@ -951,7 +1077,17 @@ def prose_issues(
         state.get("intent") in _RECOMMENDATION_INTENTS
         and not canonical.recommendations
         and not any(
-            result.get("tool_name") == "search_meals" and result.get("status") == "success"
+            result.get("status") == "success"
+            and (
+                result.get("tool_name") == "search_meals"
+                or (
+                    result.get("tool_name") == "search_personal_recipes"
+                    and any(
+                        item.get("recommendation_eligible") or item.get("explicit_match")
+                        for item in (result.get("data") or {}).get("items", [])
+                    )
+                )
+            )
             for result in state.get("tool_results", [])
         )
     ):

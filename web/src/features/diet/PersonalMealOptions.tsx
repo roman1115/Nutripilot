@@ -81,12 +81,28 @@ function PersonalMealCard({ option, threadId, disabled }: {
       setLoading(false);
     }
   };
+  const sourceLabels = current.items
+    .map((item) =>
+      item.source_label ||
+      (item.food?.kind === "personal_recipe" ? `私人食谱 v${item.food.version}` : null),
+    )
+    .filter((label): label is string => Boolean(label));
+  const reviewWarnings = Array.from(
+    new Set(current.items.flatMap((item) => item.review_warnings || [])),
+  );
   return <article className="meal-result">
     <div className="meal-result-heading">
       <div className="meal-result-icon"><Utensils size={17} /></div>
       <div>
         <span>{option.local_date} · {option.meal_type ? meals[option.meal_type] : "下一餐"} · {current.items.length === 1 ? "单品" : "搭配"}</span>
         <strong>{current.items.map((item) => item.name).join(" + ")}</strong>
+        {sourceLabels.length > 0 && (
+          <div className="diet-recipe-badges">
+            {Array.from(new Set(sourceLabels)).map((label) => (
+              <span className="diet-recipe-badge" key={label}>{label}</span>
+            ))}
+          </div>
+        )}
       </div>
     </div>
     <div className="diet-plan-actions">
@@ -116,12 +132,19 @@ function PersonalMealCard({ option, threadId, disabled }: {
       </span>)}
     </div>
     <p className="meal-result-basis">{current.reason}</p>
+    {reviewWarnings.map((warning) => (
+      <p className="diet-warning" key={warning}>{warning}</p>
+    ))}
     <details>
       <summary>营养依据</summary>
       <ul>{current.items.map((item, index) => <li key={index}>
         {item.evidence.source_uri ?
           <a href={item.evidence.source_uri} target="_blank" rel="noreferrer">{item.name}</a> :
-          item.name} · {item.evidence.calculation_note}
+          item.name}
+        {(item.source_label || item.food?.kind === "personal_recipe") &&
+          `（${item.source_label || `私人食谱 v${item.food && item.food.kind === "personal_recipe" ? item.food.version : 1}`}）`}
+        {" · "}{item.evidence.calculation_note}
+        {(item.source_label || item.food?.kind === "personal_recipe") && "；不涵盖制作过程交叉接触"}
       </li>)}</ul>
       <a href="#diet">查看饮食记录与目标</a>
     </details>

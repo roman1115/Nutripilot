@@ -178,7 +178,11 @@ class DietParsingService:
         )
 
     async def upload(
-        self, user_id: int, content: bytes, mime: str, kind: Literal["intake_image", "label_image"]
+        self,
+        user_id: int,
+        content: bytes,
+        mime: str,
+        kind: Literal["intake_image", "label_image", "recipe_image"],
     ) -> MediaAsset:
         return (await self.upload_many(user_id, [(content, mime)], kind, key=uuid4().hex))[0]
 
@@ -186,7 +190,7 @@ class DietParsingService:
         self,
         user_id: int,
         images: list[tuple[bytes, str]],
-        kind: Literal["intake_image", "label_image"],
+        kind: Literal["intake_image", "label_image", "recipe_image"],
         *,
         key: str,
     ) -> list[MediaAsset]:

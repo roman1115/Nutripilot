@@ -25,6 +25,7 @@ from nutripilot.domain.diet import (
     IngredientFood,
     MassQuantity,
     PersonalFoodRef,
+    PersonalRecipeRef,
     Quantity,
     RecipeFood,
     RecipeFractionQuantity,
@@ -33,7 +34,7 @@ from nutripilot.domain.diet import (
     UnknownQuantity,
 )
 from nutripilot.domain.execution import ExecutionOwnershipLost
-from nutripilot.domain.models import DietMemoryReference, FinalResponse
+from nutripilot.domain.models import Citation, DietMemoryReference, FinalResponse
 from nutripilot.domain.personal_meal import (
     PersonalMealChoices,
     PersonalMealItem,
@@ -42,6 +43,7 @@ from nutripilot.domain.personal_meal import (
     portion_amount,
     with_portion,
 )
+from nutripilot.domain.personal_recipes import check_recipe_allergen_gate
 from nutripilot.model_gateway import ModelGateway
 from nutripilot.model_gateway.budget import (
     ExecutionLimitExceeded,
@@ -50,7 +52,7 @@ from nutripilot.model_gateway.budget import (
     structured_request,
 )
 from nutripilot.safety import merge_dietary_terms
-from nutripilot.safety.dietary import has_dietary_conflict
+from nutripilot.safety.dietary import has_dietary_conflict, meets_ingredient_requirements
 from nutripilot.tools import ToolCall, ToolContext, ToolExecutor, ToolResult
 from nutripilot.tools.local.diet_models import GetRecommendationContext
 from nutripilot.tools.local.ports import DietTransaction
@@ -300,8 +302,16 @@ class PersonalMealRecommendation:
                 (item for item, _ in candidates.values() if isinstance(item.food, IngredientFood)),
                 None,
             )
-            for item, role in sorted(candidates.values(), key=lambda row: row[0].meal_id is None):
+            for item, role in sorted(
+                candidates.values(),
+                key=lambda row: (
+                    row[0].meal_id is None and not isinstance(row[0].food, PersonalRecipeRef),
+                    row[1] == "staple",
+                ),
+            ):
                 if pairing and (not rice or role != "dish"):
+                    continue
+                if role == "staple" and not pairing:
                     continue
                 for share in ("0.5", "0.75", "0.25", "1"):
                     fallback_context = {} if changed else context
@@ -381,6 +391,11 @@ class PersonalMealRecommendation:
                 "candidate_id": candidate_id,
                 "name": item.name,
                 "meal_role": role,
+                **(
+                    {"source_kind": "personal_recipe"}
+                    if isinstance(item.food, PersonalRecipeRef)
+                    else {}
+                ),
                 "portions": {share: self._portion_facts(item, share) for share in PORTIONS},
             }
             for candidate_id, (item, role) in candidates.items()
@@ -407,6 +422,11 @@ class PersonalMealRecommendation:
             ]
             model_context["plans_truncated"] = context["plans_truncated"] or len(rows) > 4
         prompt = PORTION_PROMPT
+        if any(key <= -1000 for key in variants):
+            prompt += (
+                "若tool_results包含search_personal_recipes的合资格私人食谱候选，"
+                "请在options中提供2-3个独立备选，并将至少1道私人食谱与公共菜谱混排。"
+            )
         if rice_pairing(state):
             prompt += "每个选项必须包含一份独立的熟米饭和至少一个dish候选。"
         payload = {
@@ -433,11 +453,28 @@ class PersonalMealRecommendation:
                         "personal_portions": [row for key, row in variants.items() if key > 0]
                     },
                 },
+                *(
+                    [
+                        {
+                            "tool_name": "search_personal_recipes",
+                            "status": "success",
+                            "data": {
+                                "personal_portions": [
+                                    row for key, row in variants.items() if key <= -1000
+                                ]
+                            },
+                        }
+                    ]
+                    if any(key <= -1000 for key in variants)
+                    else []
+                ),
                 {
                     "tool_name": "search_foods",
                     "status": "success",
                     "data": {
-                        "personal_portions": [row for key, row in variants.items() if key < 0]
+                        "personal_portions": [
+                            row for key, row in variants.items() if -1000 < key < 0
+                        ]
                     },
                 },
             ],
@@ -519,7 +556,26 @@ class PersonalMealRecommendation:
         changed: bool,
     ) -> FinalResponse:
         sources = answer_sources(state)
-        selected_ids = {item.meal_id for option in chosen for item in option.items}
+        selected_ids = {item.meal_id for option in chosen for item in option.items if item.meal_id}
+        personal_citations: list[Citation] = []
+        seen_citation_ids: set[str] = set()
+        personal_warnings: list[str] = []
+        has_personal_recipe = False
+        for option in chosen:
+            for item in option.items:
+                if isinstance(item.food, PersonalRecipeRef):
+                    has_personal_recipe = True
+                    source_id = f"personal_recipe:{item.food.id}"
+                    if source_id not in seen_citation_ids:
+                        seen_citation_ids.add(source_id)
+                        personal_citations.append(
+                            Citation(
+                                source_id=source_id,
+                                title=f"{item.name}（私人食谱 v{item.food.version}）",
+                                source_type="personal_recipe",
+                            )
+                        )
+                personal_warnings.extend(item.review_warnings)
         message = (
             "根据当天已记录的饮食和可用菜谱，给你下面的个人份量建议。"
             if used_model and not changed and (context.get("actual") or {}).get("record_count")
@@ -544,6 +600,10 @@ class PersonalMealRecommendation:
             warnings.append("菜谱过敏原标注不涵盖制作中的交叉接触，请核对实际食材。")
         if changed:
             warnings.append("生成期间饮食数据有变化。以保存预览时重新核对的资料为准。")
+        if has_personal_recipe:
+            warnings.append("包含来自你的私人食谱，营养按该版本口径估算。")
+        warnings.extend(personal_warnings)
+        warnings = list(dict.fromkeys(warnings))
         if requested_share:
             message = (
                 "已将所选方案的个人份量减半，并重新核算营养。"
@@ -562,9 +622,12 @@ class PersonalMealRecommendation:
             message=message,
             warnings=warnings,
             citations=[
-                value
-                for key, value in sources.items()
-                if key in {f"meal:{item}" for item in selected_ids}
+                *[
+                    value
+                    for key, value in sources.items()
+                    if key in {f"meal:{item}" for item in selected_ids}
+                ],
+                *personal_citations,
             ],
             diet_context=DietMemoryReference(state="personal_recommendation"),
             personal_meal_options=chosen[: task.recommendation_count or 3],
@@ -612,6 +675,7 @@ class PersonalMealRecommendation:
                 item["meal_id"]
                 for option in state["previous_personal_options"]
                 for item in option["items"]
+                if item.get("meal_id") is not None
             }
         records = _meal_records(state.get("tool_results", []))
         result = {}
@@ -673,7 +737,131 @@ class PersonalMealRecommendation:
             ):
                 for index, row in enumerate(await self._supplements(state, scope, tx), start=1):
                     result[-index] = row
+            for index, row in enumerate(
+                await self._personal_recipe_candidates(state, scope, tx), start=1001
+            ):
+                result[-index] = row
         return result
+
+    async def _personal_recipe_candidates(
+        self,
+        state: AgentState,
+        scope: GetRecommendationContext,
+        tx: DietTransaction,
+    ) -> list[tuple[PersonalMealItem, str]]:
+        text = state["user_message"].casefold()
+        slots = dish_search_slots(state)
+        task = AnswerTask.model_validate(state.get("answer_task", {}))
+        constraints = state.get("dietary_constraints", {})
+        allergies = merge_dietary_terms(constraints.get("allergens"))
+        exclusions = merge_dietary_terms(constraints.get("excluded_ingredients"))
+        required = slots.get("required_ingredients", [])
+        groups = slots.get("ingredient_any_groups", [])
+        halving = bool(recommendation_share_match(state["user_message"]))
+        prior_recipe_ids = {
+            item["food"]["id"]
+            for option in state.get("previous_personal_options", [])
+            for item in option.get("items", [])
+            if isinstance(item.get("food"), dict) and item["food"].get("kind") == "personal_recipe"
+        }
+        now = self.diet.clock()
+        recipes = await tx.list_personal_recipes(include_deleted=False)
+        candidates: list[tuple[bool, int, PersonalMealItem, str]] = []
+        for recipe in recipes:
+            if halving and str(recipe.id) not in prior_recipe_ids:
+                continue
+            name_folded = recipe.name.casefold()
+            explicit_match = name_folded in text or any(
+                alias.casefold() in text for alias in recipe.aliases
+            )
+            if (
+                not halving
+                and not explicit_match
+                and scope.meal_type is not None
+                and scope.meal_type not in recipe.meal_types
+            ):
+                continue
+            ingredient_names = [item.name_snapshot for item in recipe.ingredients]
+            if (
+                not halving
+                and (required or groups)
+                and not meets_ingredient_requirements(
+                    {"ingredients": ingredient_names}, required, groups
+                )
+            ):
+                continue
+            compliance, known_allergens, absent_map = (
+                await self.diet.personal_recipes.inspect_for_recommendation(
+                    tx, recipe, declared_allergens=allergies,
+                )
+            )
+            present_allergens = [
+                *(fact.name for fact in recipe.allergens if fact.state == "known_present"),
+                *known_allergens,
+            ]
+            if has_dietary_conflict(
+                meal_allergens=present_allergens,
+                meal_ingredients=[recipe.name, *recipe.aliases, *ingredient_names],
+                declared_allergens=allergies,
+                excluded_ingredients=exclusions,
+            ):
+                continue
+            gate_ok, gate_warnings = check_recipe_allergen_gate(
+                recipe,
+                declared_allergens=allergies,
+                excluded_ingredients=exclusions,
+                known_ingredient_allergens=known_allergens,
+                unverified_allergen_ingredients=compliance.has_unverified_allergens,
+                ingredient_allergen_absent=absent_map,
+            )
+            eligible = compliance.eligible_for_auto_recommendation and gate_ok
+            if (
+                task.meal_calorie_limit is not None
+                and recipe.evidence.nutrients.calories_kcal.value is None
+            ) or (
+                task.meal_protein_minimum is not None
+                and recipe.evidence.nutrients.protein_g.value is None
+            ):
+                eligible = False
+            if not eligible and not explicit_match and not halving:
+                continue
+            ref = PersonalRecipeRef(kind="personal_recipe", id=recipe.id, version=recipe.version)
+            try:
+                await self.diet.foods.assert_available(ref, user_id=state["user_id"], tx=tx)
+                resolved = await self.diet.foods.resolve(
+                    ref, user_id=state["user_id"], now=now, tx=tx
+                )
+            except DietError:
+                continue
+            if resolved.evidence is None:
+                continue
+            warnings = list(dict.fromkeys([*compliance.review_warnings, *gate_warnings]))
+            if not eligible and explicit_match and not warnings:
+                warnings.append(
+                    f"私人食谱“{recipe.name}”部分依据未核验，建议复核配料与份量后再食用。"
+                )
+            candidates.append(
+                (
+                    explicit_match,
+                    recipe.version,
+                    PersonalMealItem(
+                        meal_id=None,
+                        name=resolved.name,
+                        food=ref,
+                        quantity=RecipeFractionQuantity(
+                            kind="recipe_fraction",
+                            batch_multiplier=Decimal(1),
+                            share=Decimal("0.5"),
+                        ),
+                        evidence=resolved.evidence,
+                        source_label=f"私人食谱 v{recipe.version}",
+                        review_warnings=warnings,
+                    ),
+                    recipe.meal_role,
+                )
+            )
+        candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        return [(item, role) for _, _, item, role in candidates[:3]]
 
     async def _supplements(
         self,

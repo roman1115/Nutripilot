@@ -371,3 +371,43 @@ DIET_SCHEMA_V4: tuple[str, ...] = (
         CHECK(entity_type IN
           ('log','draft','preview','plan','planned_meal','personal_food','target'))""",
 )
+
+DIET_SCHEMA_V5: tuple[str, ...] = (
+    """
+    CREATE TABLE personal_recipes (
+      id UUID PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES diet_user_state(user_id),
+      version BIGINT NOT NULL CHECK (version >= 1),
+      name TEXT NOT NULL,
+      nutrition_mode TEXT NOT NULL CHECK (
+        nutrition_mode IN ('ingredient_calculated','user_reported')
+      ),
+      yield_servings NUMERIC(15,6) CHECK (
+        yield_servings IS NULL OR (yield_servings > 0 AND yield_servings <= 100)
+      ),
+      serving_label TEXT,
+      yield_cooked_grams NUMERIC(15,6) CHECK (
+        yield_cooked_grams IS NULL OR (yield_cooked_grams > 0 AND yield_cooked_grams <= 100000)
+      ),
+      meal_role TEXT NOT NULL CHECK (meal_role IN ('complete_meal','dish','staple','soup','snack')),
+      meal_types JSONB NOT NULL CHECK (jsonb_typeof(meal_types) = 'array'),
+      allergens JSONB NOT NULL CHECK (jsonb_typeof(allergens) = 'array'),
+      body JSONB NOT NULL CHECK (jsonb_typeof(body) = 'object'),
+      created_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL,
+      deleted_at TIMESTAMPTZ,
+      UNIQUE (user_id, id)
+    )
+    """,
+    """
+    CREATE INDEX personal_recipes_owner_active
+      ON personal_recipes(user_id, deleted_at, updated_at DESC, id)
+    """,
+    "ALTER TABLE media_assets DROP CONSTRAINT media_assets_kind_check",
+    """ALTER TABLE media_assets ADD CONSTRAINT media_assets_kind_check
+        CHECK (kind IN ('intake_image','label_image','recipe_image'))""",
+    "ALTER TABLE diet_purge_tombstones DROP CONSTRAINT diet_purge_tombstones_entity_type_check",
+    """ALTER TABLE diet_purge_tombstones ADD CONSTRAINT diet_purge_tombstones_entity_type_check
+        CHECK(entity_type IN
+          ('log','draft','preview','plan','planned_meal','personal_food','personal_recipe','target'))""",
+)

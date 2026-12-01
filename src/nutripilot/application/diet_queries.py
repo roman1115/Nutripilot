@@ -6,20 +6,26 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
+from nutripilot.application.personal_recipe_service import inspect_personal_recipe
 from nutripilot.domain.diet import (
     GOAL_NUTRIENTS,
     NUTRIENTS,
+    AllergenFact,
     DayStatus,
     DietError,
     DietModel,
     DifferenceRange,
     MealType,
+    NutritionSnapshot,
+    PositiveDecimal,
+    ShortText,
     SubmissionAnchor,
     summarize_nutrition,
 )
@@ -45,16 +51,30 @@ from nutripilot.domain.diet_records import (
     target_on,
     target_periods,
 )
+from nutripilot.domain.personal_recipes import (
+    MealRole,
+    PersonalRecipe,
+    PersonalRecipeSummary,
+    RecipeComplianceReport,
+    RecipeNutritionMode,
+    StaleIngredientNotice,
+    check_recipe_allergen_gate,
+    summarize_recipe,
+)
+from nutripilot.safety import merge_dietary_terms
+from nutripilot.safety.dietary import has_dietary_conflict, match_ingredient
 from nutripilot.tools.local.diet_models import (
     GetDietDeviation,
     GetDietLogs,
     GetMealPlans,
     GetNutritionSummary,
     GetNutritionTargets,
+    GetPersonalRecipe,
     GetRecommendationContext,
     IDScope,
     RangeScope,
     SearchFoods,
+    SearchPersonalRecipes,
 )
 from nutripilot.tools.local.ports import DietFoodSearch, DietStore, DietTransaction
 
@@ -89,7 +109,7 @@ async def recommendation_records(
 
 class CollectionScope(DietModel):
     kind: Literal["collection"] = "collection"
-    resource: Literal["drafts", "personal_foods"]
+    resource: Literal["drafts", "personal_foods", "personal_recipes"]
 
 
 class CollectionQuery(DietModel):
@@ -134,6 +154,66 @@ class PlanMealView(DietModel):
     actual_refs: list[ResourceRef]
 
 
+class PersonalRecipeSearchHit(DietModel):
+    """Sanitized personal recipe projection for recommendation/search (omits step prose)."""
+
+    recipe_ref: ResourceRef
+    name: ShortText
+    aliases: list[ShortText] = Field(default_factory=list)
+    meal_types: list[MealType] = Field(default_factory=list)
+    meal_role: MealRole
+    yield_servings: PositiveDecimal | None = None
+    serving_label: ShortText | None = None
+    prep_minutes: int | None = None
+    nutrition_mode: RecipeNutritionMode
+    nutrients: NutritionSnapshot
+    allergens: list[AllergenFact] = Field(default_factory=list)
+    ingredient_names: list[str] = Field(default_factory=list)
+    recommendation_eligible: bool
+    explicit_match: bool = False
+    has_unknown_nutrition: bool = False
+    has_unverified_allergens: bool = False
+    stale_ingredients: list[StaleIngredientNotice] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PersonalRecipeSearchPage(DietModel):
+    kind: Literal["personal_recipes"] = "personal_recipes"
+    scope: SearchPersonalRecipes
+    as_of: AwareDatetime
+    diet_epoch: int
+    items: list[PersonalRecipeSearchHit] = Field(default_factory=list)
+    next_cursor: None = None
+    truncated: bool = False
+    warnings: list[QueryWarning] = Field(default_factory=list)
+
+
+class PersonalRecipeToolDetail(DietModel):
+    kind: Literal["personal_recipe"] = "personal_recipe"
+    scope: ResourceRef
+    as_of: AwareDatetime
+    diet_epoch: int
+    recipe: PersonalRecipe
+    compliance: RecipeComplianceReport
+    raw_ingredients: str
+    citation: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+
+
+_PERSONAL_QUERY_PREFIX_RE = re.compile(
+    r"^(?:我(?:的|存的|自己做的)?|私人(?:的)?|个人(?:的)?|私房(?:的)?|自制(?:的)?)\s*"
+)
+
+
+def _clean_recipe_query(text: str | None) -> str:
+    if not text:
+        return ""
+    cleaned = _PERSONAL_QUERY_PREFIX_RE.sub("", text.strip())
+    for suffix in ("私人食谱", "个人食谱", "食谱", "菜谱", "的做法", "怎么做"):
+        cleaned = cleaned.replace(suffix, "")
+    return cleaned.strip()
+
+
 class ReferenceOnly(DietModel):
     ref: ResourceRef
     reason: Literal["object_too_large"] = "object_too_large"
@@ -149,6 +229,7 @@ class QueryPage[T: BaseModel](DietModel):
         "deviation",
         "drafts",
         "personal_foods",
+        "personal_recipes",
         "plan_library",
     ]
     scope: RangeScope | IDScope | SearchFoods | CollectionScope | PlanIDScope
@@ -282,6 +363,228 @@ class DietQueryService:
                 rows,
                 key=lambda row: f"{row.name.casefold()}:{row.id}",
                 ref=lambda row: ResourceRef(kind="personal_food", id=row.id, version=row.version),
+            )
+
+    async def personal_recipes(
+        self,
+        user_id: int,
+        request: CollectionQuery,
+        *,
+        search_query: str | None = None,
+        meal_type: MealType | None = None,
+        meal_role: MealRole | None = None,
+    ) -> QueryPage[PersonalRecipeSummary]:
+        async with self.store.transaction(user_id, default_timezone=self.default_timezone) as tx:
+            recipes = await tx.list_personal_recipes(include_deleted=request.include_deleted)
+            needle = search_query.strip().casefold() if search_query else ""
+            filtered = [
+                recipe
+                for recipe in recipes
+                if (
+                    not needle
+                    or needle
+                    in " ".join(
+                        [
+                            recipe.name,
+                            *recipe.aliases,
+                            *recipe.tags,
+                            *(item.name_snapshot for item in recipe.ingredients),
+                        ]
+                    ).casefold()
+                )
+                and (meal_type is None or meal_type in recipe.meal_types)
+                and (meal_role is None or recipe.meal_role == meal_role)
+            ]
+            rows: list[PersonalRecipeSummary] = []
+            for recipe in filtered:
+                compliance, _, _ = await inspect_personal_recipe(tx, self.foods, recipe)
+                rows.append(summarize_recipe(recipe, compliance))
+            return self._page(
+                tx,
+                request,
+                "personal_recipes",
+                request.scope,
+                rows,
+                key=lambda row: f"{row.name.casefold()}:{row.id}",
+                ref=lambda row: ResourceRef(
+                    kind="personal_recipe", id=row.id, version=row.version
+                ),
+            )
+
+    async def search_personal_recipes(
+        self,
+        user_id: int,
+        request: SearchPersonalRecipes,
+    ) -> PersonalRecipeSearchPage:
+        async with self.store.transaction(user_id, default_timezone=self.default_timezone) as tx:
+            recipes = await tx.list_personal_recipes(include_deleted=False)
+            now = self.clock()
+            cleaned_query = _clean_recipe_query(request.query).casefold()
+            declared_allergens = merge_dietary_terms(request.excluded_allergens)
+            excluded_ingredients = merge_dietary_terms(request.excluded_ingredients)
+            required = [item.strip() for item in request.required_ingredients if item.strip()]
+            scored: list[tuple[bool, bool, datetime, PersonalRecipeSearchHit]] = []
+            for recipe in recipes:
+                if request.meal_type is not None and request.meal_type not in recipe.meal_types:
+                    continue
+                if request.meal_role is not None and recipe.meal_role != request.meal_role:
+                    continue
+                ingredient_names = [item.name_snapshot for item in recipe.ingredients]
+                if required and not all(
+                    match_ingredient(term, ingredient_names) for term in required
+                ):
+                    continue
+                haystack = " ".join(
+                    [recipe.name, *recipe.aliases, *recipe.tags, *ingredient_names]
+                ).casefold()
+                if cleaned_query and cleaned_query not in haystack:
+                    continue
+                name_candidates = [recipe.name.casefold(), *(a.casefold() for a in recipe.aliases)]
+                explicit_match = bool(
+                    cleaned_query
+                    and any(
+                        cleaned_query == cand or cleaned_query in cand or cand in cleaned_query
+                        for cand in name_candidates
+                    )
+                )
+                compliance, known_allergens, absent_map = await inspect_personal_recipe(
+                    tx, self.foods, recipe, declared_allergens=declared_allergens,
+                )
+                present_allergens = [
+                    *(fact.name for fact in recipe.allergens if fact.state == "known_present"),
+                    *known_allergens,
+                ]
+                if has_dietary_conflict(
+                    meal_allergens=present_allergens,
+                    meal_ingredients=[recipe.name, *recipe.aliases, *ingredient_names],
+                    declared_allergens=declared_allergens,
+                    excluded_ingredients=excluded_ingredients,
+                ):
+                    continue
+                gate_ok, gate_warnings = check_recipe_allergen_gate(
+                    recipe,
+                    declared_allergens=declared_allergens,
+                    excluded_ingredients=excluded_ingredients,
+                    known_ingredient_allergens=known_allergens,
+                    unverified_allergen_ingredients=compliance.has_unverified_allergens,
+                    ingredient_allergen_absent=absent_map,
+                )
+                eligible = compliance.eligible_for_auto_recommendation and gate_ok
+                warnings = list(dict.fromkeys([*compliance.review_warnings, *gate_warnings]))
+                hit = PersonalRecipeSearchHit(
+                    recipe_ref=ResourceRef(
+                        kind="personal_recipe", id=recipe.id, version=recipe.version
+                    ),
+                    name=recipe.name,
+                    aliases=recipe.aliases,
+                    meal_types=recipe.meal_types,
+                    meal_role=recipe.meal_role,
+                    yield_servings=recipe.yield_servings,
+                    serving_label=recipe.serving_label,
+                    prep_minutes=recipe.prep_minutes,
+                    nutrition_mode=recipe.nutrition_mode,
+                    nutrients=recipe.evidence.nutrients,
+                    allergens=recipe.allergens,
+                    ingredient_names=ingredient_names,
+                    recommendation_eligible=eligible,
+                    explicit_match=explicit_match,
+                    has_unknown_nutrition=compliance.has_unknown_nutrition,
+                    has_unverified_allergens=compliance.has_unverified_allergens,
+                    stale_ingredients=compliance.stale_ingredients,
+                    warnings=warnings,
+                )
+                scored.append((explicit_match, eligible, recipe.updated_at, hit))
+            scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+            selected = [row[3] for row in scored[: request.limit]]
+            return PersonalRecipeSearchPage(
+                scope=request,
+                as_of=now,
+                diet_epoch=tx.state.diet_epoch,
+                items=selected,
+                truncated=len(scored) > len(selected),
+            )
+
+    async def get_personal_recipe(
+        self,
+        user_id: int,
+        request: GetPersonalRecipe,
+    ) -> PersonalRecipeToolDetail:
+        async with self.store.transaction(user_id, default_timezone=self.default_timezone) as tx:
+            now = self.clock()
+            recipe: PersonalRecipe | None = None
+            if request.recipe_id is not None:
+                loaded = await tx.get_personal_recipe(request.recipe_id)
+                if loaded is None:
+                    if await tx.get_tombstone("personal_recipe", request.recipe_id):
+                        raise DietError(
+                            "RESOURCE_PURGED", "Personal recipe was permanently removed."
+                        )
+                    raise DietError("NOT_FOUND", "Personal recipe not found.")
+                if loaded.deleted_at is not None:
+                    raise DietError("NOT_FOUND", "Personal recipe not found.")
+                recipe = loaded
+            else:
+                query = _clean_recipe_query(request.name).casefold()
+                active = await tx.list_personal_recipes(include_deleted=False)
+                exact = [
+                    row
+                    for row in active
+                    if row.name.casefold() == query
+                    or any(alias.casefold() == query for alias in row.aliases)
+                ]
+                matches = exact
+                if not matches and query:
+                    matches = [
+                        row
+                        for row in active
+                        if query in row.name.casefold()
+                        or any(query in alias.casefold() for alias in row.aliases)
+                    ]
+                if not matches:
+                    raise DietError("NOT_FOUND", "Personal recipe not found.")
+                if len(matches) > 1:
+                    raise DietError(
+                        "RECIPE_NAME_AMBIGUOUS",
+                        "找到多道匹配的私人食谱，请确认你要查看哪一道："
+                        + "、".join(row.name for row in matches[:5])
+                        + "。",
+                        details={
+                            "candidates": [
+                                {"recipe_id": str(row.id), "name": row.name}
+                                for row in matches[:5]
+                            ]
+                        },
+                    )
+                recipe = matches[0]
+            compliance, known_allergens, _ = await inspect_personal_recipe(tx, self.foods, recipe)
+            raw_ingredients = "、".join(
+                f"{item.name_snapshot} {item.quantity_text}".strip()
+                + ("（不计入食用）" if not item.consumed else "")
+                + ("（可选）" if item.optional else "")
+                for item in recipe.ingredients
+            )
+            warnings = list(compliance.review_warnings)
+            present_allergens = [
+                *(fact.name for fact in recipe.allergens if fact.state == "known_present"),
+                *known_allergens,
+            ]
+            if present_allergens:
+                warnings.append(
+                    f"私人食谱标注/原料含过敏原：{'、'.join(dict.fromkeys(present_allergens))}。"
+                )
+            return PersonalRecipeToolDetail(
+                scope=ResourceRef(kind="personal_recipe", id=recipe.id, version=recipe.version),
+                as_of=now,
+                diet_epoch=tx.state.diet_epoch,
+                recipe=recipe,
+                compliance=compliance,
+                raw_ingredients=raw_ingredients,
+                citation={
+                    "source_id": f"personal_recipe:{recipe.id}",
+                    "title": f"{recipe.name}（私人食谱 v{recipe.version}）",
+                    "source_type": "personal_recipe",
+                },
+                warnings=list(dict.fromkeys(warnings)),
             )
 
     async def plan_library(self, user_id: int, request: PlanLibraryQuery) -> QueryPage[DietPlan]:
@@ -571,7 +874,9 @@ class DietQueryService:
         self,
         tx: DietTransaction,
         request: GetMealPlans | GetDietLogs | CollectionQuery | PlanLibraryQuery | PlanMealsQuery,
-        kind: Literal["plans", "logs", "drafts", "personal_foods", "plan_library"],
+        kind: Literal[
+            "plans", "logs", "drafts", "personal_foods", "personal_recipes", "plan_library"
+        ],
         scope: IDScope | RangeScope | CollectionScope | PlanIDScope,
         rows: list[T],
         *,

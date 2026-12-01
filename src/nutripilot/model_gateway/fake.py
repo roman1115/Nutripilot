@@ -62,13 +62,7 @@ class FakeModelGateway:
             "answer_review": self._answer_review,
             "evaluation": self._evaluation,
             "memory_summary": self._memory_summary,
-            "personal_meal": lambda payload: {
-                "options": [
-                    [{"candidate_id": item["candidate_id"], "share": "0.5"}]
-                    for result in payload["tool_results"][1:]
-                    for item in result["data"]["personal_portions"][:2]
-                ][:2],
-            },
+            "personal_meal": _fake_personal_meal_choices,
             "diet_planner": lambda _: {
                 "complete": True,
                 "tool_calls": [],
@@ -269,6 +263,31 @@ class FakeModelGateway:
                 "再记一次",
             )
         ) or (
+            any(
+                word in message
+                for word in ("私人食谱", "个人食谱", "私房菜谱", "私房食谱", "我的食谱")
+            )
+            and any(
+                word in message
+                for word in (
+                    "新建",
+                    "创建",
+                    "保存",
+                    "存一道",
+                    "录一道",
+                    "修改",
+                    "更新",
+                    "删除",
+                    "删掉",
+                    "恢复",
+                    "有哪些",
+                    "查看",
+                    "看看",
+                    "列出",
+                )
+            )
+            and not any(word in message for word in ("餐单", "周计划", "计划"))
+        ) or (
             payload.get("active_draft_ref")
             and any(word in message for word in ("改成", "更正", "补充", "取消草稿"))
         ):
@@ -355,7 +374,10 @@ class FakeModelGateway:
         elif (
             requested
             or slots.get("ingredient_any_groups")
-            or any(word in message for word in ("吃什么", "推荐", "早餐", "午餐", "晚餐", "夜宵"))
+            or any(
+                word in message
+                for word in ("吃什么", "怎么吃", "下一餐", "推荐", "早餐", "午餐", "晚餐", "夜宵")
+            )
         ):
             intent = Intent.MEAL_RECOMMENDATION
         else:
@@ -523,8 +545,18 @@ class FakeModelGateway:
         elif intent == Intent.NUTRITION_QUERY.value and "get_nutrition" not in called:
             next_tool = "get_nutrition"
             arguments = {"name": slots.get("food_name", "")}
-        elif intent == Intent.RECIPE_QUERY.value and "get_recipe" not in called:
-            next_tool = "get_recipe"
+        elif intent == Intent.RECIPE_QUERY.value and (
+            "get_recipe" not in called and "get_personal_recipe" not in called
+        ):
+            available_names = {
+                item["function"]["name"] for item in (payload.get("available_tools") or [])
+            }
+            user_msg = str(payload.get("user_message", ""))
+            use_personal = "get_personal_recipe" in available_names and any(
+                term in user_msg
+                for term in ("我的", "私人", "个人食谱", "私房", "自制", "自己存的", "自己做的")
+            )
+            next_tool = "get_personal_recipe" if use_personal else "get_recipe"
             arguments = {"name": slots.get("food_name", "")}
         elif intent == Intent.PROFILE_UPDATE.value and "update_user_profile" not in called:
             next_tool = "update_user_profile"
@@ -685,6 +717,38 @@ def _extract_food_name(message: str) -> str | None:
     if match:
         return match.group(1).strip("，。？? ")
     return None
+
+
+def _fake_personal_meal_choices(payload: dict[str, Any]) -> dict[str, Any]:
+    tool_results = list(payload.get("tool_results") or [])
+    by_tool = {
+        str(result.get("tool_name")): (result.get("data") or {}).get("personal_portions", [])
+        for result in tool_results[1:]
+        if isinstance(result, dict)
+    }
+    personal = list(by_tool.get("search_personal_recipes") or [])
+    meals = list(by_tool.get("search_meals") or [])
+    foods = list(by_tool.get("search_foods") or [])
+    if personal and meals:
+        chosen = [meals[0], personal[0]]
+        if len(meals) > 1:
+            chosen.append(meals[1])
+        return {
+            "options": [[{"candidate_id": item["candidate_id"], "share": "0.5"}] for item in chosen]
+        }
+    if personal:
+        return {
+            "options": [
+                [{"candidate_id": item["candidate_id"], "share": "0.5"}] for item in personal[:2]
+            ]
+        }
+    return {
+        "options": [
+            [{"candidate_id": item["candidate_id"], "share": "0.5"}]
+            for items in (meals, foods)
+            for item in items[:2]
+        ][:2]
+    }
 
 
 def _profile_list(results: list[dict[str, Any]], field: str) -> list[str]:
