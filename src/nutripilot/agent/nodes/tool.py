@@ -21,6 +21,7 @@ from nutripilot.agent.planning import (
 from nutripilot.agent.state import AgentState
 from nutripilot.agent.streaming import execute_tool_with_events
 from nutripilot.domain.enums import Intent, Phase
+from nutripilot.domain.user_memory import ManageUserMemoryArgs, validate_user_memory_content
 from nutripilot.model_gateway.budget import current_budget
 from nutripilot.safety import has_dietary_conflict, merge_dietary_terms
 from nutripilot.safety.dietary import meets_ingredient_requirements
@@ -32,6 +33,7 @@ from nutripilot.tools import (
     ToolResult,
     ToolStatus,
 )
+from nutripilot.tools.errors import ToolRuntimeError
 from nutripilot.tools.local.models import CreateMealPlanArgs
 from nutripilot.tracing import TraceRecorder
 
@@ -277,9 +279,34 @@ class ToolExecutionNode:
             budget = current_budget()
             if budget:
                 budget.check()
-            perms = {"profile:read", "meal_plan:write", "profile:write", "feedback:write"}
+            perms = {
+                "profile:read",
+                "meal_plan:write",
+                "profile:write",
+                "feedback:write",
+                "memory:write",
+            }
             if self.diet is not None:
                 perms.add("diet:read")
+            if call.name == "manage_user_memory":
+                try:
+                    mem_req = ManageUserMemoryArgs.model_validate(call.arguments)
+                    if mem_req.content is not None:
+                        validate_user_memory_content(
+                            mem_req.content, mem_req.category or "cooking_habit"
+                        )
+                except ToolRuntimeError as exc:
+                    execution_state.step_count += 1
+                    results.append(
+                        ToolResult.failure(
+                            call_id=call.call_id,
+                            tool_name=call.name,
+                            code=exc.code,
+                            message=exc.safe_message,
+                            details=exc.details,
+                        ).model_dump(mode="json")
+                    )
+                    break
             context = ToolContext(
                 user_id=state["user_id"],
                 trace_id=state["trace_id"],

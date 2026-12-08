@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nutripilot.agent.answers import answer_candidate_ids, apply_approved_answer, guard_answer_facts
 from nutripilot.agent.grounding import ground_recommendation_facts
@@ -13,13 +13,66 @@ from nutripilot.domain.models import FinalResponse
 from nutripilot.safety import OutputGuard, merge_dietary_terms
 from nutripilot.tracing import TraceRecorder
 
+if TYPE_CHECKING:
+    from nutripilot.tools.local.ports import LocalDataStore
+
 
 class OutputGuardNode:
-    def __init__(self, guard: OutputGuard, recorder: TraceRecorder) -> None:
+    def __init__(
+        self,
+        guard: OutputGuard,
+        recorder: TraceRecorder,
+        data_store: LocalDataStore | None = None,
+    ) -> None:
         self.guard = guard
         self.recorder = recorder
+        self.data_store = data_store
 
     async def run(self, state: AgentState) -> dict[str, Any]:
+        frozen_safety = state.get("frozen_safety_version")
+        intent = state.get("intent")
+        if (
+            self.data_store is not None
+            and frozen_safety is not None
+            and intent
+            not in {
+                Intent.CONVERSATION.value,
+                Intent.PROFILE_UPDATE.value,
+                Intent.OTHER.value,
+                Intent.HEALTH_RISK.value,
+            }
+        ):
+            latest_profile = await self.data_store.get_user_profile(state["user_id"])
+            if latest_profile.safety_version != frozen_safety:
+                self.recorder.record(
+                    trace_id=state["trace_id"],
+                    thread_id=state["thread_id"],
+                    turn_id=state["turn_id"],
+                    user_id=state["user_id"],
+                    event_type="safety.profile_stale_blocked",
+                    component="OutputGuard",
+                    phase_before=state.get("phase"),
+                    phase_after=Phase.COMPLETED.value,
+                    payload={
+                        "frozen_safety_version": frozen_safety,
+                        "current_safety_version": latest_profile.safety_version,
+                    },
+                )
+                stale_response = FinalResponse(
+                    status="stale_profile_blocked",
+                    message=(
+                        "你在本次生成期间更新了过敏原、忌口或饮食限制。"
+                        "为确保安全，已拦截本次按旧条件生成的推荐，请重新提问以按最新设置生成。"
+                    ),
+                    warnings=["安全偏好（过敏原/饮食限制/忌口）刚刚更新，当前结果已拦截。"],
+                )
+                return {
+                    "phase": Phase.COMPLETED.value,
+                    "risk_flags": list(
+                        dict.fromkeys([*state.get("risk_flags", []), "PROFILE_SAFETY_STALE"])
+                    ),
+                    "final_response": stale_response.model_dump(mode="json"),
+                }
         raw = state.get("final_response") or {
             "status": "degraded",
             "message": "系统未生成有效回复。",

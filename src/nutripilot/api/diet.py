@@ -258,8 +258,11 @@ def parsing(active: ApplicationContainer = Depends(container)) -> DietParsingSer
     return active.diet_parsing
 
 
-def privacy(parser: DietParsingService = Depends(parsing)) -> DietPrivacyService:
-    return DietPrivacyService(parser)
+def privacy(
+    parser: DietParsingService = Depends(parsing),
+    active: ApplicationContainer = Depends(container),
+) -> DietPrivacyService:
+    return DietPrivacyService(parser, data_store=active.data_store or parser.data_store)
 
 
 def public_job(job: BackgroundJob) -> dict[str, Any]:

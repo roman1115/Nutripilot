@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nutripilot.domain.user_memory import ManageUserMemoryArgs, UserMemory
 from nutripilot.tools.errors import ToolRuntimeError
 from nutripilot.tools.local.models import (
     CreateMealPlanArgs,
@@ -48,8 +49,11 @@ def build_local_tool_definitions(
             {
                 record.meal_id
                 for record in records
-                if record.feedback_type in {"dislike", "replace"}
-                or (record.feedback_type == "rating" and (record.rating or 0) <= 2)
+                if record.revoked_at is None
+                and (
+                    record.feedback_type in {"dislike", "replace"}
+                    or (record.feedback_type == "rating" and (record.rating or 0) <= 2)
+                )
             }
         )
         return FeedbackHistory(records=records, excluded_meal_ids=excluded_meal_ids)
@@ -78,11 +82,58 @@ def build_local_tool_definitions(
             raise ToolRuntimeError(
                 "TARGET_PREVIEW_REQUIRED", "营养目标需要独立预览，请使用目标设置入口。"
             )
-        if not request.model_fields_set:
+        if not request.model_fields_set - {"expected_version"}:
             raise ToolRuntimeError(
                 "EMPTY_PROFILE_UPDATE", "At least one profile field must be provided."
             )
-        return await store.update_user_profile(_require_user(context), request)
+        return await store.update_user_profile(
+            _require_user(context),
+            request,
+            source_kind="chat_confirmed",
+            source_thread_id=context.thread_id,
+            source_message_id=f"{context.turn_id}:user" if context.turn_id else None,
+        )
+
+    async def manage_user_memory(arguments: BaseModel, context: ToolContext) -> UserMemory:
+        owner = _require_user(context)
+        _require_idempotency(context)
+        request = ManageUserMemoryArgs.model_validate(arguments)
+        source_message_id = f"{context.turn_id}:user" if context.turn_id else None
+        if request.action == "create":
+            assert request.category is not None and request.content is not None
+            return await store.create_user_memory(
+                owner,
+                category=request.category,
+                content=request.content,
+                source_kind="chat_confirmed",
+                source_thread_id=context.thread_id,
+                source_message_id=source_message_id,
+            )
+        assert request.memory_id is not None
+        if request.action == "supersede":
+            assert request.category is not None and request.content is not None
+            return await store.create_user_memory(
+                owner,
+                category=request.category,
+                content=request.content,
+                source_kind="chat_confirmed",
+                source_thread_id=context.thread_id,
+                source_message_id=source_message_id,
+                supersedes_id=request.memory_id,
+            )
+        if request.action == "update":
+            return await store.update_user_memory(
+                owner,
+                request.memory_id,
+                category=request.category,
+                content=request.content,
+                expected_version=request.expected_version,
+            )
+        return await store.delete_user_memory(
+            owner,
+            request.memory_id,
+            expected_version=request.expected_version,
+        )
 
     return [
         ToolDefinition(
@@ -138,12 +189,30 @@ def build_local_tool_definitions(
         ),
         ToolDefinition(
             name="update_user_profile",
-            description="Update persistent preferences, dislikes, allergens or health goals.",
+            description=(
+                "Update persistent preferences, dislikes, allergens or health goals. "
+                "Prefer incremental operations (add/remove/clear/set) over full list replacement."
+            ),
             arguments_model=UpdateUserProfileArgs,
             result_model=UserProfile,
             handler=update_user_profile,
             access=ToolAccess.WRITE,
             required_permission="profile:write",
+            requires_confirmation=True,
+        ),
+        ToolDefinition(
+            name="manage_user_memory",
+            description=(
+                "Create, update, supersede, or delete a controlled long-term user memory "
+                "(cooking_habit, kitchen_equipment, household, routine, taste_note) "
+                "after user confirmation. Never store allergens, medical conditions, "
+                "or calorie targets."
+            ),
+            arguments_model=ManageUserMemoryArgs,
+            result_model=UserMemory,
+            handler=manage_user_memory,
+            access=ToolAccess.WRITE,
+            required_permission="memory:write",
             requires_confirmation=True,
         ),
     ]

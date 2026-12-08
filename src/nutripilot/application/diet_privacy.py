@@ -30,16 +30,18 @@ from nutripilot.domain.execution import execution_fence
 from nutripilot.infrastructure.diet_export import EXPORT_LIMIT, DietArchive
 from nutripilot.infrastructure.diet_export import csv_bytes as csv_bytes
 from nutripilot.infrastructure.diet_media import PrivateFiles, file_sha256
-from nutripilot.infrastructure.diet_store import _media_ids
+from nutripilot.infrastructure.diet_store import MemoryDietStore, _media_ids
 
 if TYPE_CHECKING:
     from nutripilot.application.diet_parsing import DietParsingService
+    from nutripilot.tools.local.ports import LocalDataStore
 
 
 class PurgeRequest(DietModel):
     record_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     food_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     recipe_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
+    memory_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     plan_ids: Annotated[list[ShortText], Field(max_length=10000)] = Field(default_factory=list)
     target_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
 
@@ -49,6 +51,7 @@ class PurgeRequest(DietModel):
             self.record_ids,
             self.food_ids,
             self.recipe_ids,
+            self.memory_ids,
             self.plan_ids,
             self.target_ids,
         )
@@ -60,8 +63,11 @@ class PurgeRequest(DietModel):
 
 
 class DietPrivacyService:
-    def __init__(self, parser: DietParsingService) -> None:
+    def __init__(
+        self, parser: DietParsingService, *, data_store: LocalDataStore | None = None
+    ) -> None:
         self.parser, self.diet, self.jobs = parser, parser.diet, parser.jobs
+        self.data_store = data_store or parser.data_store
         self.files = PrivateFiles(
             Path(parser.settings.diet_export_root)
             if parser.settings.diet_export_root
@@ -211,6 +217,27 @@ class DietPrivacyService:
                         content = await asyncio.to_thread(self.parser.media.read, asset.storage_key)
                         await asyncio.to_thread(archive.media, f"media/{asset.id}.png", content)
                         exported_media.add(media_id)
+                if self.data_store is not None:
+                    profile = await self.data_store.get_user_profile(job.user_id)
+                    memories = await self.data_store.list_user_memories(
+                        job.user_id, include_superseded=True, include_deleted=True
+                    )
+                    feedback = await self.data_store.list_feedback(job.user_id)
+                    await asyncio.to_thread(
+                        archive.extra_json,
+                        "profile_metadata.json",
+                        profile.model_dump(mode="json"),
+                    )
+                    await asyncio.to_thread(
+                        archive.extra_json,
+                        "user_memories.json",
+                        [item.model_dump(mode="json") for item in memories],
+                    )
+                    await asyncio.to_thread(
+                        archive.extra_json,
+                        "feedback.json",
+                        [item.model_dump(mode="json") for item in feedback],
+                    )
                 checksum, size = await asyncio.to_thread(archive.finish)
         return ExportArtifact(
             storage_key=key,
@@ -303,6 +330,17 @@ class DietPrivacyService:
                 notices.append(
                     "仅清除私人食谱及其编辑副本；独立记录/餐单已冻结的营养证据和共享图片保留，须另行清除这些对象才能删除。"
                 )
+            for memory_id in request.memory_ids:
+                if self.data_store is None:
+                    raise DietError("DEPENDENCY_UNAVAILABLE", "长期记忆存储未就绪。")
+                memory = await self.data_store.get_user_memory(user_id, memory_id)
+                if memory is None:
+                    raise DietError("NOT_FOUND", "User memory not found.")
+                if memory.deleted_at is None:
+                    raise DietError("PURGE_REQUIRES_DELETED", "请先删除长期记忆。")
+                refs.append(ResourceRef(kind="user_memory", id=memory.id, version=memory.version))
+            if request.memory_ids:
+                notices.append("永久清除已删除长期记忆条目，清除后不可恢复或从备份复活。")
             for plan_id in request.plan_ids:
                 plan = await tx.get_plan(plan_id)
                 if plan is None:
@@ -437,6 +475,22 @@ class DietPrivacyService:
                 if ref.kind == "log" and (log is None or log.version != ref.version):
                     raise DietError("VERSION_CONFLICT", "Record changed; review purge again.")
                 media_ids.update(await tx.purge_resource(ref, self.diet.clock()))
+                if (
+                    ref.kind == "user_memory"
+                    and self.data_store is not None
+                    and isinstance(self.diet.store, MemoryDietStore)
+                ):
+                    mem = await self.data_store.get_user_memory(user_id, ref.uuid)
+                    if mem is not None:
+                        if mem.version != ref.version:
+                            raise DietError(
+                                "VERSION_CONFLICT", "Resource changed; review purge again."
+                            )
+                        if mem.deleted_at is None:
+                            raise DietError(
+                                "PURGE_REQUIRES_DELETED", "请先删除长期记忆，再核对永久清除影响。"
+                            )
+                        await self.data_store.purge_user_memories(user_id, [ref.uuid])
                 if log and log.temporal.local_date:
                     await tx.set_day_status(log.temporal.local_date, "open")
             media_refs = []

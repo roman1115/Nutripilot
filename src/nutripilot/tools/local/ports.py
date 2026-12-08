@@ -26,10 +26,12 @@ from nutripilot.domain.diet_records import (
     ResourceRef,
 )
 from nutripilot.domain.personal_recipes import PersonalRecipe
+from nutripilot.domain.user_memory import MemoryCategory, MemorySourceKind, UserMemory
 from nutripilot.tools.local.models import (
     CreateMealPlanArgs,
     FeedbackRecord,
     MealPlan,
+    ProfileSourceKind,
     RecordFeedbackArgs,
     UpdateUserProfileArgs,
     UserProfile,
@@ -41,7 +43,13 @@ class LocalDataStore(Protocol):
     async def get_user_profile(self, user_id: int) -> UserProfile: ...
 
     async def update_user_profile(
-        self, user_id: int, update: UpdateUserProfileArgs
+        self,
+        user_id: int,
+        update: UpdateUserProfileArgs,
+        *,
+        source_kind: ProfileSourceKind = "ui_manual",
+        source_thread_id: str | None = None,
+        source_message_id: str | None = None,
     ) -> UserProfile: ...
 
     async def create_meal_plan(
@@ -53,6 +61,56 @@ class LocalDataStore(Protocol):
     ) -> FeedbackRecord: ...
 
     async def list_feedback(self, user_id: int) -> list[FeedbackRecord]: ...
+
+    async def revoke_feedback(
+        self, user_id: int, feedback_id: str, *, reason: str | None = None
+    ) -> FeedbackRecord: ...
+
+    async def list_user_memories(
+        self,
+        user_id: int,
+        *,
+        category: MemoryCategory | None = None,
+        include_superseded: bool = False,
+        include_deleted: bool = False,
+        query: str | None = None,
+    ) -> list[UserMemory]: ...
+
+    async def get_user_memory(self, user_id: int, memory_id: UUID) -> UserMemory | None: ...
+
+    async def create_user_memory(
+        self,
+        user_id: int,
+        *,
+        category: MemoryCategory,
+        content: str,
+        source_kind: MemorySourceKind = "ui_manual",
+        source_thread_id: str | None = None,
+        source_message_id: str | None = None,
+        supersedes_id: UUID | None = None,
+    ) -> UserMemory: ...
+
+    async def update_user_memory(
+        self,
+        user_id: int,
+        memory_id: UUID,
+        *,
+        category: MemoryCategory | None = None,
+        content: str | None = None,
+        expected_version: int | None = None,
+    ) -> UserMemory: ...
+
+    async def delete_user_memory(
+        self,
+        user_id: int,
+        memory_id: UUID,
+        *,
+        expected_version: int | None = None,
+    ) -> UserMemory: ...
+
+    async def restore_user_memory(self, user_id: int, memory_id: UUID) -> UserMemory: ...
+
+    async def purge_user_memories(self, user_id: int, memory_ids: list[UUID]) -> list[UUID]: ...
 
 
 class WeatherProvider(Protocol):

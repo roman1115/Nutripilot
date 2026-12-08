@@ -41,10 +41,14 @@ class AgentState(TypedDict, total=False):
     conversation_evidence: list[dict[str, Any]]
     messages: Annotated[list[AnyMessage], add_messages]
     memory_summary: dict[str, Any]
+    memory_epoch: int
     history_loaded_through: int
     context_snapshot: dict[str, Any]
     active_constraints: dict[str, Any]
-    history_query: str | None
+    frozen_profile_version: int | None
+    frozen_safety_version: int | None
+    user_memories: list[dict[str, Any]]
+    history_query: str | dict[str, Any] | None
     history_recalled: bool
     input_token_ratio: float
     compression_requested: bool
@@ -115,8 +119,12 @@ def new_agent_state(
         conversation_evidence=[],
         messages=[],
         memory_summary={},
+        memory_epoch=1,
         history_loaded_through=0,
         context_snapshot={},
+        frozen_profile_version=None,
+        frozen_safety_version=None,
+        user_memories=[],
         compression_requested=False,
         compression_attempted=False,
         memory_finalized_run_id=None,

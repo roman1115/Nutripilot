@@ -23,22 +23,20 @@ from nutripilot.application.history import (
     ConversationStore,
     ConversationSummary,
 )
+from nutripilot.domain.chat_history import (
+    InvalidConfirmationStateError as InvalidConfirmationStateError,
+)
+from nutripilot.domain.chat_history import (
+    ThreadBusyError as ThreadBusyError,
+)
+from nutripilot.domain.chat_history import (
+    ThreadNotFoundError as ThreadNotFoundError,
+)
 from nutripilot.domain.enums import Intent, Phase
 
 if TYPE_CHECKING:
     from nutripilot.application.diet_parsing import DietParsingService
-
-
-class ThreadNotFoundError(LookupError):
-    pass
-
-
-class InvalidConfirmationStateError(ValueError):
-    pass
-
-
-class ThreadBusyError(RuntimeError):
-    pass
+    from nutripilot.memory.vector_index import ChatMemoryIndexer
 
 
 class ChatService:
@@ -53,6 +51,7 @@ class ChatService:
         self.history = history
         self.timezone_name = timezone_name
         self.diet_parsing: DietParsingService | None = None
+        self.memory_indexer: ChatMemoryIndexer | None = None
         ZoneInfo(timezone_name)
         self._active: dict[str, tuple[int, asyncio.Task[Any]]] = {}
 
@@ -260,6 +259,7 @@ class ChatService:
         # Existing thread memory is updated by the graph, never overwritten by turn defaults.
         for field in (
             "memory_summary",
+            "memory_epoch",
             "messages",
             "history_loaded_through",
             "recent_messages",
@@ -275,12 +275,17 @@ class ChatService:
         ]
         state["response_created_at"] = 0
         if self.history and persist:
+            user_history_msg = ConversationMessage(
+                id=f"{state['turn_id']}:user", role="user", content=message
+            )
             await asyncio.to_thread(
                 self.history.append,
                 user_id,
                 thread_id,
-                ConversationMessage(id=f"{state['turn_id']}:user", role="user", content=message),
+                user_history_msg,
             )
+            if self.memory_indexer is not None:
+                self.memory_indexer.schedule_index_messages(user_id, thread_id, [user_history_msg])
         if previous:
             state["active_draft_ref"] = previous.get("active_draft_ref")
             state["diet_query_refs"] = previous.get("diet_query_refs", [])
@@ -557,18 +562,23 @@ class ChatService:
             if state.get("requires_confirmation")
             else "本轮请求已结束。"
         )
+        assistant_msg = ConversationMessage(
+            id=f"{state['turn_id']}:{suffix}",
+            role="assistant",
+            content=str(content),
+            trace_id=state["trace_id"],
+            response=response,
+            created_at=datetime.fromtimestamp(state["response_created_at"], UTC)
+            if state.get("response_created_at")
+            else datetime.now(UTC),
+        )
         await asyncio.to_thread(
             self.history.append,
             state["user_id"],
             state["thread_id"],
-            ConversationMessage(
-                id=f"{state['turn_id']}:{suffix}",
-                role="assistant",
-                content=str(content),
-                trace_id=state["trace_id"],
-                response=response,
-                created_at=datetime.fromtimestamp(state["response_created_at"], UTC)
-                if state.get("response_created_at")
-                else datetime.now(UTC),
-            ),
+            assistant_msg,
         )
+        if self.memory_indexer is not None:
+            self.memory_indexer.schedule_index_messages(
+                state["user_id"], state["thread_id"], [assistant_msg]
+            )

@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str | None = None
     qdrant_collection: str = "meal_search"
+    qdrant_memory_collection: str | None = None
     mcp_enabled: bool = True
     mcp_server_url: str = "http://localhost:8010/mcp"
     mcp_internal_token: str | None = None
@@ -92,7 +93,17 @@ class Settings(BaseSettings):
             raise ValueError("API_LOCAL_USER_ID requires non-production mode and no access tokens")
         if self.app_mode == "production" and not self.api_access_tokens:
             raise ValueError("API_ACCESS_TOKENS is required in production")
+        if self.resolved_qdrant_memory_collection == self.qdrant_collection:
+            raise ValueError("QDRANT_MEMORY_COLLECTION must be isolated from QDRANT_COLLECTION")
         return self
+
+    @property
+    def resolved_qdrant_memory_collection(self) -> str:
+        if self.qdrant_memory_collection and self.qdrant_memory_collection.strip():
+            return self.qdrant_memory_collection.strip()
+        if self.embedding_provider == "bge":
+            return "chat_memory_bge_m3"
+        return f"chat_memory_{self.embedding_provider}"
 
     @property
     def uses_fake_model(self) -> bool:

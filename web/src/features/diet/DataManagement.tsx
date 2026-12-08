@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Download, FileArchive, LoaderCircle, RefreshCw, Trash2, X } from "lucide-react";
 import { ErrorNotice, LoadingState } from "../../components/Common";
-import { privateResponse } from "../../lib/api";
+import { getUserMemories, privateResponse } from "../../lib/api";
+import type { UserMemory } from "../../types";
 import { dietGet, dietWrite, loadLogs, loadPersonalFoods, loadPersonalRecipes, loadPlanLibrary } from "./api";
 import type { DietJob, DietLog, DietPlan, Page, PersonalFood, PersonalRecipeSummary, Target } from "./types";
 
@@ -16,10 +17,11 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
   const [recipes, setRecipes] = useState<PersonalRecipeSummary[]>([]);
   const [plans, setPlans] = useState<DietPlan[]>([]);
   const [targets, setTargets] = useState<Target[]>([]);
+  const [memories, setMemories] = useState<UserMemory[]>([]);
   const [foodCursor, setFoodCursor] = useState<string | null>(null);
   const [recipeCursor, setRecipeCursor] = useState<string | null>(null);
   const [planCursor, setPlanCursor] = useState<string | null>(null);
-  const [otherSelected, setOtherSelected] = useState<{ food_ids: string[]; recipe_ids: string[]; plan_ids: string[]; target_ids: string[] }>({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] });
+  const [otherSelected, setOtherSelected] = useState<{ food_ids: string[]; recipe_ids: string[]; memory_ids: string[]; plan_ids: string[]; target_ids: string[] }>({ food_ids: [], recipe_ids: [], memory_ids: [], plan_ids: [], target_ids: [] });
   const [media, setMedia] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,12 +35,13 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     const generation = ++refreshGeneration.current;
     setLoading(true);
     try {
-      const [logs, foodPage, recipePage, planPage, targetPage] = await Promise.all([
+      const [logs, foodPage, recipePage, planPage, targetPage, memoryItems] = await Promise.all([
         loadLogs(`/logs?start_date=${start}&end_date=${end}&include_deleted=true`),
         loadPersonalFoods("/personal-foods?include_deleted=true"),
         loadPersonalRecipes("/personal-recipes?include_deleted=true"),
         loadPlanLibrary(`/plan-library?start_date=${start}&end_date=${end}&include_deleted=true`),
         dietGet<Page<{ target: Target }>>(`/targets?start_date=${start}&end_date=${end}`),
+        getUserMemories({ includeDeleted: true }),
       ]);
       if (generation !== refreshGeneration.current) return;
       setRecords(logs.items.filter((log) => log.deleted_at)); setCursor(logs.next_cursor);
@@ -46,10 +49,11 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
       setRecipes(recipePage.items.filter((recipe) => recipe.deleted_at)); setRecipeCursor(recipePage.next_cursor);
       setPlans(planPage.items.filter((plan) => plan.deleted_at)); setPlanCursor(planPage.next_cursor);
       setTargets(targetPage.items.map((period) => period.target));
+      setMemories(memoryItems.filter((item) => item.status === "deleted"));
     } catch (caught) { if (generation === refreshGeneration.current) throw caught; }
     finally { if (generation === refreshGeneration.current) setLoading(false); }
   }, [start, end]);
-  useEffect(() => { setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] }); }, [start, end]);
+  useEffect(() => { setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], memory_ids: [], plan_ids: [], target_ids: [] }); }, [start, end]);
   useEffect(() => { if (online && start && end) void refresh().catch((caught) => setError(String(caught))); return () => { refreshGeneration.current += 1; }; }, [online, start, end, refresh]);
   useEffect(() => {
     let active = true;
@@ -74,12 +78,12 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const choice = (kind: keyof typeof otherSelected, id: string, label: string) => <label className="diet-trash-row" key={id}><input type="checkbox" checked={otherSelected[kind].includes(id)} onChange={(event) => setOtherSelected((values) => ({ ...values, [kind]: event.target.checked ? [...values[kind], id] : values[kind].filter((value) => value !== id) }))} /><span>{label}</span></label>;
-  const count = selected.length + otherSelected.food_ids.length + otherSelected.recipe_ids.length + otherSelected.plan_ids.length + otherSelected.target_ids.length;
+  const count = selected.length + otherSelected.food_ids.length + otherSelected.recipe_ids.length + otherSelected.memory_ids.length + otherSelected.plan_ids.length + otherSelected.target_ids.length;
   return <section className="diet-data-management" aria-label="数据管理" aria-busy={loading}>
     <div className="diet-section-heading"><h2>数据管理</h2><button className="icon-button" title="刷新数据管理" aria-label="刷新数据管理" disabled={busy || loading || !online} onClick={() => void act(refresh)}><RefreshCw size={17} /></button></div>
     {loading && <LoadingState label="正在读取数据管理" />}{error && <ErrorNotice message={error} />}{message && <p role="status">{message}</p>}
     <h3>导出饮食数据</h3>
-    <p className="muted">导出范围包含饮食记录、周餐单、营养目标、个人食物与私人食谱（含私有成品图）。</p>
+    <p className="muted">导出范围包含饮食记录、周餐单、营养目标、个人食物、私人食谱（含私有成品图）以及画像元数据、长期记忆与菜品反馈。</p>
     <form onSubmit={(event) => { event.preventDefault(); void act(async () => {
       const job = await dietWrite<DietJob>("/exports", { start_date: exportStart, end_date: exportEnd, include_media: media });
       setJobs((values) => [job, ...values.filter((value) => value.id !== job.id)]); setMessage("导出任务已提交。");
@@ -113,8 +117,11 @@ export function DataManagement({ start, end, online, onChanged }: { start: strin
     <p className="muted">清除生效点会改变对应日期的目标比较，确认前请核对影响。</p>
     {!targets.length && <p className="muted">此范围没有目标生效点。</p>}
     {targets.map((target) => choice("target_ids", target.id, `${target.effective_date} · 目标版本 ${target.version}`))}
+    <h3>长期记忆回收站</h3>
+    {!loading && !memories.length && <p className="muted">没有已删除长期记忆。</p>}
+    {memories.map((memory) => choice("memory_ids", memory.id, `${memory.content.slice(0, 60)}（v${memory.version}）`))}
     <div className="modal-actions"><button className="button button-secondary" disabled={busy || !online || !count} onClick={() => void act(async () => setPreview(await dietWrite<PurgePreview>("/purge/previews", { record_ids: selected, ...otherSelected })))}><Trash2 size={16} />核对永久清除（{count}）</button></div>
-    {preview && <PurgeDialog preview={preview} online={online} onClose={() => setPreview(null)} onSaved={() => { setPreview(null); setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], plan_ids: [], target_ids: [] }); setMessage("所选数据已永久清除，文件清理任务已提交。"); onChanged(); void act(refresh); }} />}
+    {preview && <PurgeDialog preview={preview} online={online} onClose={() => setPreview(null)} onSaved={() => { setPreview(null); setSelected([]); setOtherSelected({ food_ids: [], recipe_ids: [], memory_ids: [], plan_ids: [], target_ids: [] }); setMessage("所选数据已永久清除，文件清理任务已提交。"); onChanged(); void act(refresh); }} />}
   </section>;
 }
 

@@ -10,7 +10,7 @@ import tempfile
 import zipfile
 from collections.abc import Iterator
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from nutripilot.domain.diet import DietError
 from nutripilot.domain.diet_records import (
@@ -215,6 +215,15 @@ class DietArchive:
         self.checksums[name] = {
             "sha256": hashlib.sha256(content).hexdigest(),
             "bytes": len(content),
+        }
+
+    def extra_json(self, name: str, payload: Any) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._count(len(raw))
+        self.archive.writestr(name, raw)
+        self.checksums[name] = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
         }
 
     def finish(self) -> tuple[str, int]:

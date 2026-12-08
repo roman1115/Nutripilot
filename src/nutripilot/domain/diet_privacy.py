@@ -39,6 +39,7 @@ class PurgeTombstone(DietModel):
         "planned_meal",
         "personal_food",
         "personal_recipe",
+        "user_memory",
         "target",
     ]
     entity_id: str

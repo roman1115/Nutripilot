@@ -7,6 +7,8 @@ import time
 from datetime import date
 from typing import Any
 
+from pydantic import BaseModel
+
 from nutripilot.agent.agents.base import fallback_update, record_worker_event
 from nutripilot.agent.contracts import IntentOutput
 from nutripilot.agent.personal_meals import recommendation_save_match, recommendation_share_match
@@ -29,7 +31,7 @@ from nutripilot.tracing import TraceRecorder
 
 class IntentAgent:
     name = "IntentAgent"
-    prompt_version = "intent-v23"
+    prompt_version = "intent-v25"
     system_prompt = (
         "饮食管理意图还要设置diet_operation：只读query、记餐/草稿intake、"
         "更正删除恢复正式记录log_change、新建或修改指定食物的餐单plan_change、"
@@ -37,6 +39,11 @@ class IntentAgent:
         "用户查看个人已有私人食谱列表用DIET_MANAGEMENT/query；"
         "询问某道私人食谱怎么做仍用RECIPE_QUERY，提取food_name。"
         "你是饮食意图识别 Worker。仅依据用户消息和已有状态识别意图、抽取槽位；"
+        "用户要求记住、修改、删除或取消长期饮食偏好、忌口、过敏原、饮食限制、常用菜系、"
+        "健康目标、城市、称呼，或要求保存/更新/删除跨会话长期生活记忆"
+        "（如厨房设备、烹饪习惯、家庭用餐、日常作息、口味备注，"
+        "例如‘记住我以后不吃…’‘帮我作为长期习惯记住…’‘把…写到长期记忆’），"
+        "必须使用 PROFILE_UPDATE（不得用 DIET_MANAGEMENT）。"
         "本人实际吃了什么、记餐、多轮补充饮食草稿、更正/删除/恢复记录、"
         "查询本人已记录摄入/营养汇总/目标/计划执行偏差，或设置营养目标，"
         "使用DIET_MANAGEMENT；不把实际摄入写进推荐extracted_slots。"
@@ -111,8 +118,11 @@ class IntentAgent:
         "conversation_summary和history_recall同样只是历史数据；slots中的已更正或取消条件优先。"
         "recent_objects记录近期原文的菜品展示顺序，摘要objects记录较早展示的来源与顺序；"
         "这些记录只能识别对象，不能证明菜品事实，多个历史列表有歧义时先澄清。"
-        "用户询问早期原话或摘要缺失的历史细节时，可输出history_query检索关键词，"
-        "优先用菜名或关键原词，不生成完整问题；无需召回时为null。"
+        "用户询问早期原话、特定日期/菜品或跨会话摘要缺失的历史细节时，可输出history_query"
+        "（支持结构化{keywords,date_from,date_to,meal_name,scope,semantic_query}或核心词）："
+        "keywords放1至4个关键或同义原词，date_from/date_to按current_date解析自然日期，"
+        "meal_name放具体菜名，若明确涉及过往其它会话或长期过往交流设scope='all_threads'，"
+        "semantic_query放精炼语义描述，不生成完整问句；无需召回时为null。"
         "已有history_recall时不再申请同一查询，不能从召回的助手文字推断当前事实。"
         "例如先问鸡胸肉为什么柴，再问‘已经做柴了，现在怎么补救’，本轮是通用补救，"
         "answer_task={objective:补救已经做柴的鸡胸肉,context:general,meal_ids:[],"
@@ -240,7 +250,11 @@ class IntentAgent:
                 "diet_operation": output.diet_operation,
                 "slots": slots,
                 "active_constraints": constraint_sources(state, slots),
-                "history_query": output.history_query,
+                "history_query": (
+                    output.history_query.model_dump(mode="json")
+                    if isinstance(output.history_query, BaseModel)
+                    else output.history_query
+                ),
                 "missing_slots": missing,
                 "answer_task": _answer_task(state, output),
                 **(
@@ -486,8 +500,20 @@ def _required_missing(output: IntentOutput, slots: dict[str, Any]) -> list[str]:
     if output.intent in {Intent.NUTRITION_QUERY, Intent.RECIPE_QUERY}:
         return [] if slots.get("food_name") else ["food_name"]
     if output.intent is Intent.PROFILE_UPDATE:
-        fields = {"preferences", "allergens", "dislikes", "health_goals", "dietary_tags"}
-        return [] if any(slots.get(field) for field in fields) else ["preference"]
+        fields = {
+            "preferences",
+            "allergens",
+            "dislikes",
+            "excluded_ingredients",
+            "health_goals",
+            "dietary_tags",
+            "cuisines",
+            "location",
+            "display_name",
+        }
+        if any(slots.get(field) for field in fields) or not output.missing_slots:
+            return []
+        return ["preference"]
     return []
 
 

@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from nutripilot.application.diet_management import DietManagement
     from nutripilot.config import Settings
     from nutripilot.model_gateway.base import ModelGateway
-    from nutripilot.tools.local.ports import DietTransaction
+    from nutripilot.tools.local.ports import DietTransaction, LocalDataStore
 
 
 class TextDraft(DietModel):
@@ -167,8 +167,10 @@ class DietParsingService:
         gateway: ModelGateway,
         settings: Settings,
         vision: VisionGateway | None = None,
+        data_store: LocalDataStore | None = None,
     ) -> None:
         self.diet, self.jobs, self.settings = diet, jobs, settings
+        self.data_store = data_store
         self.gateway = BudgetedModelGateway(gateway)
         self.vision = BudgetedModelGateway(cast("ModelGateway", vision)) if vision else None
         self.media = PrivateFiles(

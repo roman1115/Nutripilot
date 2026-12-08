@@ -414,6 +414,15 @@ class MemoryDietTransaction:
     async def purge_resource(self, ref: ResourceRef, now: datetime) -> list[UUID]:
         if ref.kind == "log":
             return await self.purge_log(ref.uuid, now)
+        if ref.kind == "user_memory":
+            self._data.tombstones[("user_memory", str(ref.id))] = PurgeTombstone(
+                user_id=self.state.user_id,
+                entity_type="user_memory",
+                entity_id=str(ref.id),
+                version=ref.version,
+                purged_at=now,
+            )
+            return []
         resource = await _purge_resource(self, ref)
         if resource is None:
             return []
@@ -1314,6 +1323,40 @@ class PostgresDietTransaction:
         self.privacy_changed = True
         if ref.kind == "log":
             return await self.purge_log(ref.uuid, now)
+        if ref.kind == "user_memory":
+            mem = (
+                await self.connection.execute(
+                    text(
+                        "SELECT version, deleted_at FROM user_memories "
+                        "WHERE user_id=:owner AND id=:id FOR UPDATE"
+                    ),
+                    {"owner": self.state.user_id, "id": ref.uuid},
+                )
+            ).mappings().first()
+            if mem is None:
+                return []
+            if int(mem["version"]) != ref.version:
+                raise DietError("VERSION_CONFLICT", "Resource changed; review purge again.")
+            if mem["deleted_at"] is None:
+                raise DietError("PURGE_REQUIRES_DELETED", "请先删除长期记忆，再核对永久清除影响。")
+            await self.connection.execute(
+                text(
+                    "INSERT INTO diet_purge_tombstones"
+                    "(user_id,entity_type,entity_id,version,purged_at) "
+                    "VALUES (:owner,'user_memory',:id,:version,:now) ON CONFLICT DO NOTHING"
+                ),
+                {
+                    "owner": self.state.user_id,
+                    "id": str(ref.id),
+                    "version": ref.version,
+                    "now": now,
+                },
+            )
+            await self.connection.execute(
+                text("DELETE FROM user_memories WHERE user_id=:owner AND id=:id"),
+                {"owner": self.state.user_id, "id": ref.uuid},
+            )
+            return []
         resource = await _purge_resource(self, ref)
         if resource is None:
             return []

@@ -54,6 +54,9 @@ from nutripilot.tracing import TraceRecorder
 
 if TYPE_CHECKING:
     from nutripilot.application.diet_management import DietManagement
+    from nutripilot.memory.vector_index import ChatMemoryVectorIndex
+    from nutripilot.retrieval.ports import Embedder
+    from nutripilot.tools.local.ports import LocalDataStore
 
 
 class AgentGraph:
@@ -249,6 +252,9 @@ def create_agent_graph(
     token_budget: int = 24000,
     context_window: int = 32768,
     diet: DietManagement | None = None,
+    data_store: LocalDataStore | None = None,
+    vector_index: ChatMemoryVectorIndex | None = None,
+    embedder: Embedder | None = None,
 ) -> AgentGraph:
     """Build the deterministic graph with three online LLM Worker Agents."""
 
@@ -263,9 +269,16 @@ def create_agent_graph(
     clarify = ClarifyNode(recorder)
     tool = ToolExecutionNode(tool_executor, recorder, diet)
     confirmation = ConfirmationNode(recorder, diet)
-    output = OutputGuardNode(OutputGuard(), recorder)
+    output = OutputGuardNode(OutputGuard(), recorder, data_store=data_store)
     budget = BudgetExceededNode(recorder)
-    memory = MemoryNodes(gateway, recorder, context_window=context_window)
+    memory = MemoryNodes(
+        gateway,
+        recorder,
+        context_window=context_window,
+        data_store=data_store,
+        vector_index=vector_index,
+        embedder=embedder,
+    )
 
     graph = StateGraph(AgentState)
     graph.add_node("memory_load", memory.load)

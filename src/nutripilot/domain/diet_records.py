@@ -64,6 +64,7 @@ class ResourceRef(DietModel):
         "target",
         "personal_food",
         "personal_recipe",
+        "user_memory",
         "draft",
         "preview",
         "day_status",

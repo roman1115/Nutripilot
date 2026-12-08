@@ -7,6 +7,7 @@ import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -90,6 +91,7 @@ async def replay_deletions(
                     "planned_meal": "planned_meals",
                     "personal_food": "personal_foods",
                     "personal_recipe": "personal_recipes",
+                    "user_memory": "user_memories",
                     "target": "nutrition_targets",
                 }[kind]
                 values = {
@@ -150,3 +152,19 @@ async def replay_deletions(
         ).scalar_one():
             await connection.execute(text("UPDATE background_jobs SET artifact=NULL"))
     return count
+
+
+async def reconcile_chat_memory_after_restore(
+    task_store: Any,
+    vector_index: Any,
+    embedder: Any,
+    *,
+    user_id: int | None = None,
+) -> int:
+    """Rebuild chat vector index from authoritative PG archive after offline backup replay."""
+
+    from nutripilot.memory.vector_index import rebuild_chat_memory_index
+
+    return await rebuild_chat_memory_index(
+        task_store, vector_index, embedder, user_id=user_id, recreate=user_id is None
+    )

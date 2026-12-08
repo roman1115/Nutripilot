@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, cast
-from uuid import uuid4
+from typing import Any, Literal, NoReturn, cast
+from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -26,6 +27,8 @@ from nutripilot.api.schemas import (
     ProfileUpdateRequest,
     RunConfirmationRequest,
     RunRequest,
+    ThreadMemoryForgetRequest,
+    ThreadMemoryPurgeTurnsRequest,
 )
 from nutripilot.application import (
     ApplicationContainer,
@@ -40,12 +43,45 @@ from nutripilot.application.chat_service import (
 )
 from nutripilot.application.evaluation_service import EvaluationBusyError
 from nutripilot.application.runtime import start_container, stop_container
+from nutripilot.domain.user_memory import (
+    MemoryCategory,
+    UserMemory,
+    UserMemoryCreateRequest,
+    UserMemoryPatchRequest,
+)
 from nutripilot.evaluation import EvalReport, load_dataset
 from nutripilot.infrastructure.chat_tasks import QueueFullError, RequestConflictError
 from nutripilot.paths import project_root
 from nutripilot.retrieval.catalog import calculate_recipe
 from nutripilot.tools.errors import ToolRuntimeError
 from nutripilot.tools.local.models import FeedbackRecord, RecordFeedbackArgs, UserProfile
+
+
+def _parse_optional_if_match(value: str | None) -> int | None:
+    if value is None:
+        return None
+    match = re.fullmatch(r'(?:"([1-9][0-9]*)"|([1-9][0-9]*))', value.strip())
+    if match is None:
+        raise HTTPException(422, detail={"code": "INVALID_VERSION", "message": "版本格式无效。"})
+    return int(match.group(1) or match.group(2))
+
+
+def _raise_memory_tool_error(exc: ToolRuntimeError) -> NoReturn:
+    status = 400
+    if exc.code in {"MEMORY_CATEGORY_FORBIDDEN", "MEMORY_POLICY_BLOCKED", "MEMORY_INVALID_CONTENT"}:
+        status = 422
+    elif exc.code in {
+        "MEMORY_VERSION_CONFLICT",
+        "MEMORY_LIMIT_EXCEEDED",
+        "PROFILE_VERSION_CONFLICT",
+    }:
+        status = 409
+    elif exc.code in {"MEMORY_NOT_FOUND", "FEEDBACK_NOT_FOUND"}:
+        status = 404
+    raise HTTPException(
+        status_code=status,
+        detail={"code": exc.code, "message": exc.safe_message, "details": exc.details},
+    ) from exc
 
 
 def create_app(container: ApplicationContainer | None = None) -> FastAPI:
@@ -541,9 +577,69 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         service: ChatRunService = Depends(runs),
     ) -> None:
         try:
-            await asyncio.to_thread(service.store.restore_thread, user_id, thread_id)
+            await service.restore_thread(user_id, thread_id)
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在或已超过回收站保留期。") from exc
+
+    @app.get("/api/v1/chat/threads/{thread_id}/memory", tags=["chat"])
+    async def get_thread_memory(
+        thread_id: str,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.get_thread_memory(user_id, thread_id)
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
+
+    @app.post("/api/v1/chat/threads/{thread_id}/memory/forget", tags=["chat"])
+    async def forget_thread_memory(
+        thread_id: str,
+        payload: ThreadMemoryForgetRequest,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.forget_turns(
+                user_id,
+                thread_id,
+                turn_ids=payload.turn_ids,
+                message_ids=payload.message_ids,
+                reset_summary=payload.reset_summary,
+                reason=payload.reason,
+            )
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        except ThreadBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
+
+    @app.post("/api/v1/chat/threads/{thread_id}/memory/purge-turns", tags=["chat"])
+    async def purge_thread_turns(
+        thread_id: str,
+        payload: ThreadMemoryPurgeTurnsRequest,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.purge_turns(
+                user_id,
+                thread_id,
+                turn_ids=payload.turn_ids,
+                reason=payload.reason,
+            )
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        except ThreadBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
 
     @app.get("/api/v1/threads/{thread_id}/messages", tags=["chat"])
     async def thread_messages(
@@ -642,20 +738,26 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.get("/api/v1/profile", response_model=UserProfile, tags=["profile"])
     async def get_profile(
+        response: Response,
         container: ApplicationContainer = Depends(get_container),
         user_id: int = Depends(get_user_id),
     ) -> UserProfile:
         from nutripilot.application.diet_compatibility import DietCompatibility
 
         profile = UserProfile.model_validate(await container.data_store.get_user_profile(user_id))
-        return await DietCompatibility(container.diet).profile(user_id, profile)
+        merged = await DietCompatibility(container.diet).profile(user_id, profile)
+        response.headers["ETag"] = f'"{merged.profile_version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return merged
 
     @app.put("/api/v1/profile", response_model=None, tags=["profile"])
     async def update_profile(
         payload: ProfileUpdateRequest,
+        response: Response,
         container: ApplicationContainer = Depends(get_container),
         user_id: int = Depends(get_user_id),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        if_match: str | None = Header(default=None, alias="If-Match"),
     ) -> Any:
         from fastapi.responses import JSONResponse
 
@@ -682,10 +784,36 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                 content=preview.model_dump(mode="json"),
                 headers={"Cache-Control": "no-store", "ETag": f'"{preview.version}"'},
             )
-        profile = UserProfile.model_validate(
-            await container.data_store.update_user_profile(user_id, payload.to_domain())
-        )
-        return await DietCompatibility(container.diet).profile(user_id, profile)
+        header_version = _parse_optional_if_match(if_match)
+        if (
+            header_version is not None
+            and payload.expected_version is not None
+            and header_version != payload.expected_version
+        ):
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "PROFILE_VERSION_CONFLICT",
+                    "message": "请求头版本与请求体版本不一致。",
+                },
+            )
+        domain_update = payload.to_domain()
+        if header_version is not None and domain_update.expected_version is None:
+            domain_update = domain_update.model_copy(update={"expected_version": header_version})
+        try:
+            profile = UserProfile.model_validate(
+                await container.data_store.update_user_profile(
+                    user_id,
+                    domain_update,
+                    source_kind="ui_manual",
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        merged = await DietCompatibility(container.diet).profile(user_id, profile)
+        response.headers["ETag"] = f'"{merged.profile_version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return merged
 
     @app.get("/api/v1/meal-plans", tags=["meal-plans"])
     async def get_meal_plans(
@@ -695,6 +823,161 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         from nutripilot.application.diet_compatibility import DietCompatibility
 
         return await DietCompatibility(container.diet).plans(user_id)
+
+    @app.get("/api/v1/feedback", response_model=list[FeedbackRecord], tags=["feedback"])
+    async def list_feedback(
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> list[FeedbackRecord]:
+        response.headers["Cache-Control"] = "no-store"
+        records = await container.data_store.list_feedback(user_id)
+        return [FeedbackRecord.model_validate(item) for item in records]
+
+    @app.post(
+        "/api/v1/feedback/{feedback_id}/revoke",
+        response_model=FeedbackRecord,
+        tags=["feedback"],
+    )
+    async def revoke_feedback(
+        feedback_id: str,
+        response: Response,
+        reason: str | None = Query(default=None, max_length=200),
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> FeedbackRecord:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            revoked = await container.data_store.revoke_feedback(
+                user_id, feedback_id, reason=reason
+            )
+            return FeedbackRecord.model_validate(revoked)
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+
+    @app.get("/api/v1/memories", response_model=list[UserMemory], tags=["memories"])
+    async def list_memories(
+        response: Response,
+        category: MemoryCategory | None = Query(default=None),
+        include_superseded: bool = Query(default=False),
+        include_deleted: bool = Query(default=False),
+        query: str | None = Query(default=None, max_length=100),
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> list[UserMemory]:
+        response.headers["Cache-Control"] = "no-store"
+        memories = await container.data_store.list_user_memories(
+            user_id,
+            category=category,
+            include_superseded=include_superseded,
+            include_deleted=include_deleted,
+            query=query,
+        )
+        return [UserMemory.model_validate(item) for item in memories]
+
+    @app.post(
+        "/api/v1/memories", response_model=UserMemory, status_code=201, tags=["memories"]
+    )
+    async def create_memory(
+        payload: UserMemoryCreateRequest,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> UserMemory:
+        try:
+            created = UserMemory.model_validate(
+                await container.data_store.create_user_memory(
+                    user_id,
+                    category=payload.category,
+                    content=payload.content,
+                    source_kind="ui_manual",
+                    supersedes_id=payload.supersedes_id,
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{created.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return created
+
+    @app.patch("/api/v1/memories/{memory_id}", response_model=UserMemory, tags=["memories"])
+    async def update_memory(
+        memory_id: UUID,
+        payload: UserMemoryPatchRequest,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> UserMemory:
+        header_version = _parse_optional_if_match(if_match)
+        if (
+            header_version is not None
+            and payload.expected_version is not None
+            and header_version != payload.expected_version
+        ):
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "MEMORY_VERSION_CONFLICT",
+                    "message": "请求头版本与请求体版本不一致。",
+                },
+            )
+        expected = header_version if header_version is not None else payload.expected_version
+        try:
+            updated = UserMemory.model_validate(
+                await container.data_store.update_user_memory(
+                    user_id,
+                    memory_id,
+                    category=payload.category,
+                    content=payload.content,
+                    expected_version=expected,
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{updated.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return updated
+
+    @app.delete("/api/v1/memories/{memory_id}", response_model=UserMemory, tags=["memories"])
+    async def delete_memory(
+        memory_id: UUID,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> UserMemory:
+        expected = _parse_optional_if_match(if_match)
+        try:
+            deleted = UserMemory.model_validate(
+                await container.data_store.delete_user_memory(
+                    user_id, memory_id, expected_version=expected
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{deleted.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return deleted
+
+    @app.post(
+        "/api/v1/memories/{memory_id}/restore", response_model=UserMemory, tags=["memories"]
+    )
+    async def restore_memory(
+        memory_id: UUID,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> UserMemory:
+        try:
+            restored = UserMemory.model_validate(
+                await container.data_store.restore_user_memory(user_id, memory_id)
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{restored.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return restored
 
     @app.post("/api/v1/feedback", response_model=FeedbackRecord, tags=["feedback"])
     async def record_feedback(

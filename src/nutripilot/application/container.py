@@ -21,6 +21,7 @@ from nutripilot.infrastructure.diet_foods import CatalogDietFoodResolver
 from nutripilot.infrastructure.diet_store import MemoryDietStore
 from nutripilot.infrastructure.history import InMemoryConversationStore, SQLiteConversationStore
 from nutripilot.infrastructure.run_store import SQLiteRunStore
+from nutripilot.memory.vector_index import ChatMemoryIndexer, InMemoryChatMemoryIndex
 from nutripilot.model_gateway import (
     FakeModelGateway,
     ModelGateway,
@@ -72,6 +73,7 @@ class ApplicationContainer:
     chat_worker_task: Any | None = None
     chat_worker: Any | None = None
     diet_parsing: DietParsingService | None = None
+    chat_memory_indexer: ChatMemoryIndexer | None = None
 
 
 def build_container(
@@ -108,6 +110,13 @@ def build_container(
     selected_executor = tool_executor or _build_tool_executor(
         selected_store, selected_settings, diet
     )
+    memory_embedder = _build_embedder(selected_settings)
+    memory_vector_index = InMemoryChatMemoryIndex(
+        collection_name=selected_settings.resolved_qdrant_memory_collection
+    )
+    memory_indexer = ChatMemoryIndexer(
+        memory_vector_index, memory_embedder, recorder=selected_recorder
+    )
     graph = create_agent_graph(
         gateway=selected_gateway,
         tool_executor=selected_executor,
@@ -117,12 +126,16 @@ def build_container(
         token_budget=selected_settings.agent_token_budget,
         context_window=selected_settings.model_context_window,
         diet=diet,
+        data_store=selected_store,
+        vector_index=memory_vector_index,
+        embedder=memory_embedder,
     )
     chat_service = ChatService(
         graph,
         SQLiteConversationStore(run_store) if run_store else InMemoryConversationStore(),
         timezone_name=selected_settings.user_timezone,
     )
+    chat_service.memory_indexer = memory_indexer
     return ApplicationContainer(
         settings=selected_settings,
         gateway=selected_gateway,
@@ -138,6 +151,7 @@ def build_container(
         diet=diet,
         runtime_mode=selected_settings.app_mode,
         run_store=run_store,
+        chat_memory_indexer=memory_indexer,
     )
 
 

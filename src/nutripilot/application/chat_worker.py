@@ -44,7 +44,11 @@ class ChatWorker:
         self.stopping = asyncio.Event()
         self.ready = asyncio.Event()
         self.parsing = chat.diet_parsing
-        self.privacy = DietPrivacyService(self.parsing) if self.parsing else None
+        self.privacy = (
+            DietPrivacyService(self.parsing, data_store=self.parsing.data_store)
+            if self.parsing
+            else None
+        )
         self.jobs_active: dict[str, tuple[asyncio.Task[None], RunExecution, BackgroundJob]] = {}
 
     async def run(self) -> None:
@@ -402,13 +406,19 @@ class ChatWorker:
             else "completed"
         )
         result = ChatResponse.from_state(state).model_dump(mode="json")
+        assistant_msg = response_message(state, row["kind"], time.time())
         await asyncio.to_thread(
             self.store.finish,
             row["id"],
             row["version"],
             status,
             result,
-            response_message(state, row["kind"], time.time()),
+            assistant_msg,
             (state.get("error") or {}).get("code"),
             dict(state),
+            expected_memory_epoch=state.get("memory_epoch"),
         )
+        if self.chat.memory_indexer is not None:
+            self.chat.memory_indexer.schedule_index_messages(
+                row["user_id"], row["thread_id"], [assistant_msg]
+            )

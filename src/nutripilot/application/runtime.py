@@ -22,6 +22,7 @@ from nutripilot.infrastructure.chat_tasks import ChatTaskStore
 from nutripilot.infrastructure.diet_deletions import DeletionJournal
 from nutripilot.infrastructure.diet_store import PostgresDietStore
 from nutripilot.infrastructure.memory import load_seed_store
+from nutripilot.memory.vector_index import ChatMemoryIndexer, QdrantChatMemoryIndex
 from nutripilot.paths import project_root
 from nutripilot.retrieval import RetrievalService
 from nutripilot.tools import ToolExecutor, ToolRegistry
@@ -148,6 +149,18 @@ async def start_container(container: ApplicationContainer) -> None:
                     except BaseException:
                         await connection.invalidate()
                         raise
+        from nutripilot.application.container import _build_embedder
+
+        memory_embedder = _build_embedder(container.settings)
+        memory_vector_index = QdrantChatMemoryIndex.from_url(
+            container.settings.qdrant_url,
+            api_key=container.settings.qdrant_api_key,
+            collection_name=container.settings.resolved_qdrant_memory_collection,
+        )
+        memory_indexer = ChatMemoryIndexer(
+            memory_vector_index, memory_embedder, recorder=container.recorder
+        )
+        stack.push_async_callback(memory_indexer.close)
         graph = create_agent_graph(
             gateway=container.gateway,
             tool_executor=executor,
@@ -158,6 +171,9 @@ async def start_container(container: ApplicationContainer) -> None:
             token_budget=container.settings.agent_token_budget,
             context_window=container.settings.model_context_window,
             diet=diet,
+            data_store=store,
+            vector_index=memory_vector_index,
+            embedder=memory_embedder,
         )
         tasks = ChatTaskStore.create(container.settings.database_url, container.settings.chat_queue)
         await asyncio.to_thread(tasks.initialize)
@@ -169,12 +185,14 @@ async def start_container(container: ApplicationContainer) -> None:
             tasks,
             timezone_name=container.settings.user_timezone,
         )
+        chat_service.memory_indexer = memory_indexer
 
         container.data_store = store
         container.diet = diet
         container.tool_executor = executor
         container.graph = graph
         container.chat_service = chat_service
+        container.chat_memory_indexer = memory_indexer
         container.chat_runs = ChatRunService(
             chat_service, tasks, container.settings.chat_max_queued
         )
@@ -221,7 +239,9 @@ async def _setup_diet_jobs(container: ApplicationContainer, tasks: ChatTaskStore
                 max_retries=0,
             )
         )
-    parser = DietParsingService(container.diet, jobs, gateway, settings, vision)
+    parser = DietParsingService(
+        container.diet, jobs, gateway, settings, vision, data_store=container.data_store
+    )
     container.diet_parsing = parser
     container.chat_service.diet_parsing = parser
 
@@ -235,6 +255,11 @@ async def stop_container(container: ApplicationContainer) -> None:
         container.chat_worker_task = None
     if container.chat_runs is not None and not container.settings.uses_external_infrastructure:
         container.chat_runs.store.close()
+    if (
+        container.chat_memory_indexer is not None
+        and not container.settings.uses_external_infrastructure
+    ):
+        await container.chat_memory_indexer.close()
     container.chat_runs = None
     if container.diet_parsing:
         from nutripilot.model_gateway import OpenAICompatibleModelGateway

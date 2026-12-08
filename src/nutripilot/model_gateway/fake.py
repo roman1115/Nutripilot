@@ -419,9 +419,21 @@ class FakeModelGateway:
             else:
                 missing.append("food_name")
         if intent is Intent.PROFILE_UPDATE and not any(
-            key in slots for key in ("allergens", "preferences", "excluded_ingredients")
+            key in slots
+            for key in (
+                "allergens",
+                "preferences",
+                "excluded_ingredients",
+                "dislikes",
+                "cuisines",
+                "health_goals",
+                "dietary_tags",
+                "location",
+            )
         ):
-            missing.append("preference")
+            stripped = message.strip("，,。！!？? ")
+            if not ("记住" in stripped and len(stripped) > 6):
+                missing.append("preference")
 
         return {
             "intent": intent.value,
@@ -558,13 +570,55 @@ class FakeModelGateway:
             )
             next_tool = "get_personal_recipe" if use_personal else "get_recipe"
             arguments = {"name": slots.get("food_name", "")}
-        elif intent == Intent.PROFILE_UPDATE.value and "update_user_profile" not in called:
-            next_tool = "update_user_profile"
-            arguments = {
-                key: slots[key]
-                for key in ("allergens", "preferences", "dislikes", "health_goals", "dietary_tags")
-                if key in slots
+        elif (
+            intent == Intent.PROFILE_UPDATE.value
+            and "update_user_profile" not in called
+            and "manage_user_memory" not in called
+        ):
+            available_names = {
+                item["function"]["name"] for item in (payload.get("available_tools") or [])
             }
+            user_msg = str(payload.get("user_message", "")).strip()
+            if "manage_user_memory" in available_names and any(
+                term in user_msg
+                for term in ("空气炸锅", "烤箱", "微波炉", "电饭煲", "厨房", "习惯", "作息", "家里")
+            ):
+                content = user_msg
+                for prefix in ("请记住我", "请记住", "记住我", "记住", "帮我记下"):
+                    if content.startswith(prefix):
+                        content = content[len(prefix) :].strip(" ，。！!")
+                        break
+                category = (
+                    "kitchen_equipment"
+                    if any(t in user_msg for t in ("空气炸锅", "烤箱", "微波炉", "电饭煲", "厨房"))
+                    else "routine"
+                )
+                next_tool = "manage_user_memory"
+                arguments = {
+                    "action": "create",
+                    "category": category,
+                    "content": content or user_msg,
+                }
+            else:
+                next_tool = "update_user_profile"
+                operations: list[dict[str, Any]] = []
+                seen_fields: set[str] = set()
+                for key in (
+                    "allergens",
+                    "preferences",
+                    "dislikes",
+                    "excluded_ingredients",
+                    "health_goals",
+                    "dietary_tags",
+                ):
+                    if not slots.get(key):
+                        continue
+                    target_field = "dislikes" if key == "excluded_ingredients" else key
+                    if target_field in seen_fields:
+                        continue
+                    seen_fields.add(target_field)
+                    operations.append({"field": target_field, "op": "add", "values": slots[key]})
+                arguments = {"operations": operations} if operations else {}
 
         if next_tool is None:
             return {"complete": True, "tool_calls": [], "plan_summary": "所需信息已收集"}

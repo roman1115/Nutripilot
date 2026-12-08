@@ -78,6 +78,7 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
             "conversation_summary": snapshot["conversation_summary"],
             "history_recall": snapshot.get("history_recall", []),
             "recent_objects": snapshot.get("recent_objects", []),
+            "user_memories": snapshot.get("user_memories", []),
         }
     if state.get("messages") or state.get("memory_summary"):
         recent = [
@@ -106,6 +107,7 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
                 for message in ordered_messages(state)
                 if message.additional_kwargs.get("displayed_meals")
             ],
+            "user_memories": state.get("user_memories", []),
         }
     # Old checkpoints and isolated agent callers retain a read-only compatibility path.
     return {
@@ -113,6 +115,7 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
         "conversation_summary": state.get("conversation_summary"),
         "history_recall": [],
         "recent_objects": [],
+        "user_memories": state.get("user_memories", []),
     }
 
 
