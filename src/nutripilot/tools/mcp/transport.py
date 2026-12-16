@@ -48,11 +48,17 @@ class StreamableHTTPMCPTransport:
         url: str,
         *,
         token: str | None = None,
+        headers: dict[str, str] | None = None,
         timeout_seconds: float = 5.0,
+        follow_redirects: bool = False,
+        allow_text_fallback: bool = False,
     ) -> None:
         self.url = _normalise_mcp_url(url)
         self.token = token
+        self.headers = dict(headers) if headers else None
         self.timeout_seconds = timeout_seconds
+        self.follow_redirects = follow_redirects
+        self.allow_text_fallback = allow_text_fallback
         self.identity = f"streamable-http:{self.url}"
 
     @classmethod
@@ -72,6 +78,7 @@ class StreamableHTTPMCPTransport:
                 description=tool.description or "",
                 input_schema=getattr(tool, "inputSchema", None)
                 or getattr(tool, "input_schema", {}),
+                annotations=_extract_annotations(getattr(tool, "annotations", None)),
             )
             for tool in response.tools
         ]
@@ -96,20 +103,40 @@ class StreamableHTTPMCPTransport:
         try:
             return json.loads(combined)
         except (TypeError, json.JSONDecodeError) as exc:
+            if self.allow_text_fallback and combined:
+                return {"text": combined}
             raise ToolRuntimeError(
                 "MCP_INVALID_RESPONSE",
                 "The nutrition tool returned an invalid response.",
             ) from exc
 
     def _session(self) -> _MCPClientSessionContext:
-        return _MCPClientSessionContext(self.url, self.token, self.timeout_seconds)
+        return _MCPClientSessionContext(
+            self.url,
+            self.token,
+            self.timeout_seconds,
+            headers=self.headers,
+            follow_redirects=self.follow_redirects,
+        )
 
 
 class _MCPClientSessionContext:
-    def __init__(self, url: str, token: str | None, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        url: str,
+        token: str | None,
+        timeout_seconds: float,
+        *,
+        headers: dict[str, str] | None = None,
+        follow_redirects: bool = False,
+    ) -> None:
         self.url = url
-        self.headers = {"Authorization": f"Bearer {token}"} if token else None
+        merged = {"Authorization": f"Bearer {token}"} if token else {}
+        if headers:
+            merged.update(headers)
+        self.headers = merged or None
         self.timeout_seconds = timeout_seconds
+        self.follow_redirects = follow_redirects
         self._transport_context: Any | None = None
         self._session_context: Any | None = None
         self._http_client_context: Any | None = None
@@ -133,6 +160,7 @@ class _MCPClientSessionContext:
                 ) from exc
             self._http_client_context = httpx.AsyncClient(
                 headers=self.headers,
+                follow_redirects=self.follow_redirects,
                 timeout=httpx.Timeout(
                     self.timeout_seconds,
                     connect=min(5.0, self.timeout_seconds),
@@ -166,6 +194,17 @@ class _MCPClientSessionContext:
             finally:
                 if self._http_client_context is not None:
                     await self._http_client_context.__aexit__(exc_type, exc, traceback)
+
+
+def _extract_annotations(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if hasattr(raw, "model_dump"):
+        dumped = raw.model_dump(by_alias=True, exclude_none=True)
+        return dict(dumped) if isinstance(dumped, dict) else {}
+    return {}
 
 
 def _normalise_mcp_url(url: str) -> str:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -34,6 +34,12 @@ class Citation(BaseModel):
     uri: str | None = None
     score: float | None = Field(default=None, ge=0)
     excerpt: str | None = None
+    trust_level: Literal[
+        "verified_catalog",
+        "personal_record",
+        "web_unverified",
+        "external_mcp_unverified",
+    ] = "verified_catalog"
 
 
 class IngredientIdentity(BaseModel):

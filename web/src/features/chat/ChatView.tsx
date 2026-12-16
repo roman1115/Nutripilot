@@ -7,7 +7,10 @@ import {
   ChevronDown,
   ChevronRight,
   EyeOff,
+  Globe,
+  Plug,
   Search,
+  Sparkles,
   Trash2,
   BrainCircuit,
   Check,
@@ -37,8 +40,8 @@ import { meals } from "../diet/types";
 import type { PersonalMealOption } from "../diet/types";
 import {
   ApiError, cancelRun, deleteConversation, forgetThreadTurns, getChatSnapshot, getConversations,
-  getThread, getThreadMemory, getTrace, purgeThreadTurns, restoreConversation, streamChat,
-  subscribeRun, submitConfirmation, normalizePlanItem,
+  getExtensionTools, getThread, getThreadMemory, getTrace, purgeThreadTurns, restoreConversation,
+  streamChat, subscribeRun, submitConfirmation, normalizePlanItem,
 } from "../../lib/api";
 import {
   asArray, asRecord, firstNumber, firstString, formatDuration,
@@ -48,10 +51,13 @@ import type {
   ChatMessage,
   ChatStreamEvent,
   Citation,
+  CitationTrustLevel,
   ConnectionState,
   ConversationSummary,
+  GroupedExtensionTools,
   MealRecommendation,
   PendingConfirmation,
+  RunOptions,
   ThreadMemoryState,
   ToolActivity,
   TraceRun,
@@ -115,6 +121,8 @@ const componentLabels: Record<string, string> = {
   update_user_profile: "更新饮食偏好",
   manage_user_memory: "管理长期记忆",
   query_dietary_guidelines: "查询饮食指南",
+  web_search: "联网搜索",
+  deep_research: "深度研究",
 };
 
 const profileFieldLabels: Record<string, string> = {
@@ -175,8 +183,30 @@ function getInitialThreadId(): string {
 }
 
 function normalizeName(value: string): string {
-  const key = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  return componentLabels[key] || value.replace(/_/g, " ");
+  const trimmed = value.trim();
+  if (trimmed.startsWith("ext_mcp__")) {
+    const rest = trimmed.slice("ext_mcp__".length);
+    return `外部 MCP · ${rest.replace(/__/g, " / ")}`;
+  }
+  if (trimmed.startsWith("subagent__")) {
+    const rest = trimmed.slice("subagent__".length);
+    return `专家子代理 · ${rest}`;
+  }
+  const key = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  return componentLabels[key] || trimmed.replace(/_/g, " ");
+}
+
+function safeExternalUrl(value?: string): string | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 function activityKind(name: string): ToolActivity["kind"] {
@@ -212,17 +242,37 @@ function normalizeCitations(value: unknown): Citation[] {
   const citations: Citation[] = [];
   for (const item of asArray(value)) {
     const source = asRecord(item);
+    const meta = asRecord(source.metadata);
     const title = firstString(source.title, source.name, source.source_title, source.source);
     if (!title) continue;
+    const rawTrust = firstString(source.trust_level, meta.trust_level);
+    const sourceType = firstString(source.source_type);
+    const trustLevel: CitationTrustLevel | undefined =
+      rawTrust === "web_unverified" ||
+      rawTrust === "external_mcp_unverified" ||
+      rawTrust === "user_unverified" ||
+      rawTrust === "authoritative"
+        ? rawTrust
+        : sourceType === "personal_recipe"
+        ? "user_unverified"
+        : undefined;
     citations.push({
       id: (source.id as string | number | undefined) ?? (source.source_id as string | number | undefined),
       title,
-      source: firstString(source.source, source.publisher) ?? ({
-        recipe: "来源菜谱", meal: "菜品记录", ingredient: "食材营养数据", personal_recipe: "私人食谱",
-      } as Record<string, string>)[String(source.source_type)],
+      source: firstString(source.source, source.publisher, meta.domain) ?? ({
+        recipe: "来源菜谱",
+        meal: "菜品记录",
+        ingredient: "食材营养数据",
+        personal_recipe: "私人食谱",
+        web_search: "网络搜索参考",
+        deep_research: "深度研究参考",
+        external_mcp: "外部只读 MCP",
+      } as Record<string, string>)[String(sourceType)],
+      sourceType,
+      trustLevel,
       excerpt: firstString(source.excerpt, source.content, source.text),
       score: firstNumber(source.score, source.relevance_score),
-      url: firstString(source.url, source.uri),
+      url: safeExternalUrl(firstString(source.url, source.uri)),
     });
   }
   return citations;
@@ -310,10 +360,36 @@ export function ChatView({ active, connection, onTraceDiscovered, onOpenTrace }:
 function ChatSession({
   threadId, select, active, connection, onTraceDiscovered, onOpenTrace,
 }: ChatViewProps & { threadId: string; select: (id: string) => void }) {
-  const draftKey = `nutripilot.draft.${sessionStorage.getItem("nutripilot.userId") || "1"}.${threadId}`;
+  const userId = sessionStorage.getItem("nutripilot.userId") || "1";
+  const draftKey = `nutripilot.draft.${userId}.${threadId}`;
+  const optionsKey = `nutripilot.runOptions.${userId}`;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [activities, setActivities] = useState<ToolActivity[]>([]);
   const [draft, setDraft] = useState(() => sessionStorage.getItem(draftKey) || "");
+  const [extensionTools, setExtensionTools] = useState<GroupedExtensionTools | null>(null);
+  const [extensionsMenuOpen, setExtensionsMenuOpen] = useState(false);
+  const [runOptions, setRunOptions] = useState<RunOptions>(() => {
+    try {
+      const raw = localStorage.getItem(optionsKey);
+      if (raw) {
+        const parsed = asRecord(JSON.parse(raw));
+        const mode = firstString(parsed.webResearchMode);
+        return {
+          webResearchMode:
+            mode === "search" || mode === "deep_research" ? mode : "off",
+          enabledMcpTools: asArray(parsed.enabledMcpTools).filter(
+            (item): item is string => typeof item === "string",
+          ),
+          enabledSubagents: asArray(parsed.enabledSubagents).filter(
+            (item): item is string => typeof item === "string",
+          ),
+        };
+      }
+    } catch {
+      // Ignore malformed local state and start with safe defaults.
+    }
+    return { webResearchMode: "off", enabledMcpTools: [], enabledSubagents: [] };
+  });
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
@@ -360,6 +436,43 @@ function ChatSession({
     if (draft) sessionStorage.setItem(draftKey, draft);
     else sessionStorage.removeItem(draftKey);
   }, [draft, draftKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(optionsKey, JSON.stringify(runOptions));
+    } catch {
+      // Ignore storage quota errors in restricted contexts.
+    }
+  }, [optionsKey, runOptions]);
+
+  useEffect(() => {
+    if (!active || connection !== "online") return;
+    let cancelled = false;
+    void getExtensionTools()
+      .then((tools) => {
+        if (cancelled) return;
+        setExtensionTools(tools);
+        const validMcp = new Set(
+          tools.externalMcp.flatMap((group) => group.tools.map((tool) => tool.fullName)),
+        );
+        const validSubagents = new Set(
+          tools.subagents
+            .filter((agent) => agent.enabled && !agent.deletedAt)
+            .map((agent) => agent.name),
+        );
+        setRunOptions((prev) => ({
+          webResearchMode: tools.webResearch.enabled ? prev.webResearchMode : "off",
+          enabledMcpTools: prev.enabledMcpTools.filter((name) => validMcp.has(name)),
+          enabledSubagents: prev.enabledSubagents.filter((name) => validSubagents.has(name)),
+        }));
+      })
+      .catch(() => {
+        // Keep chat usable if extensions discovery fails temporarily.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, connection]);
 
   useEffect(() => {
     const desktop = window.matchMedia("(min-width: 1100px)");
@@ -773,6 +886,7 @@ function ChatSession({
 
     const component = firstString(
       source.tool_name,
+      source.subagent,
       source.agent,
       source.node,
       source.component,
@@ -942,8 +1056,9 @@ function ChatSession({
     let completedTraceId: string | undefined;
 
     try {
+      setExtensionsMenuOpen(false);
       await streamChat(
-        { threadId, message: trimmed, requestId: requestRef.current.id },
+        { threadId, message: trimmed, requestId: requestRef.current.id, runOptions },
         (event) => {
           if (!mountedRef.current) return;
           const type = event.type.toLowerCase();
@@ -1328,7 +1443,22 @@ function ChatSession({
                       {message.citations.map((citation, index) => (
                         <div className="citation-item" key={`${citation.id ?? citation.title}-${index}`}>
                           <div>
-                            <strong>{citation.title}</strong>
+                            <div className="citation-heading-row">
+                              <strong>{citation.title}</strong>
+                              {citation.trustLevel === "web_unverified" ? (
+                                <span className="citation-trust-badge is-unverified">
+                                  网络参考（未核验）
+                                </span>
+                              ) : citation.trustLevel === "external_mcp_unverified" ? (
+                                <span className="citation-trust-badge is-unverified">
+                                  外部工具（未核验）
+                                </span>
+                              ) : citation.trustLevel === "user_unverified" ? (
+                                <span className="citation-trust-badge is-unverified">
+                                  用户自定义（未核验）
+                                </span>
+                              ) : null}
+                            </div>
                             {citation.source ? <span>{citation.source}</span> : null}
                             {citation.excerpt ? <p>{citation.excerpt}</p> : null}
                           </div>
@@ -1339,7 +1469,12 @@ function ChatSession({
                               </span>
                             ) : null}
                             {citation.url ? (
-                              <a href={citation.url} target="_blank" rel="noreferrer" aria-label={`打开 ${citation.title}`}>
+                              <a
+                                href={citation.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`打开 ${citation.title}`}
+                              >
                                 <ExternalLink size={15} />
                               </a>
                             ) : null}
@@ -1393,6 +1528,155 @@ function ChatSession({
           {connection === "offline" ? (
             <div className="offline-strip">暂时无法连接服务，请稍后重试。</div>
           ) : null}
+          <div className="composer-toolbar" aria-label="联网与扩展控制栏">
+            <button
+              type="button"
+              className={`mode-chip${runOptions.webResearchMode === "search" ? " is-active" : ""}`}
+              disabled={!extensionTools?.webResearch.enabled || connection !== "online"}
+              title={
+                extensionTools?.webResearch.enabled
+                  ? "按本轮开启/关闭联网搜索"
+                  : "服务端未配置联网检索"
+              }
+              onClick={() =>
+                setRunOptions((prev) => ({
+                  ...prev,
+                  webResearchMode: prev.webResearchMode === "search" ? "off" : "search",
+                }))
+              }
+            >
+              <Globe size={14} />
+              <span>联网搜索</span>
+            </button>
+            <button
+              type="button"
+              className={`mode-chip${runOptions.webResearchMode === "deep_research" ? " is-active" : ""}`}
+              disabled={!extensionTools?.webResearch.enabled || connection !== "online"}
+              title={
+                extensionTools?.webResearch.enabled
+                  ? "按本轮开启/关闭深度研究（多子查询综合对比）"
+                  : "服务端未配置联网检索"
+              }
+              onClick={() =>
+                setRunOptions((prev) => ({
+                  ...prev,
+                  webResearchMode:
+                    prev.webResearchMode === "deep_research" ? "off" : "deep_research",
+                }))
+              }
+            >
+              <Sparkles size={14} />
+              <span>深度研究</span>
+            </button>
+            <div className="extension-capsule-wrap">
+              <button
+                type="button"
+                className={`mode-chip extension-capsule${
+                  runOptions.enabledMcpTools.length + runOptions.enabledSubagents.length > 0
+                    ? " is-active"
+                    : ""
+                }`}
+                aria-expanded={extensionsMenuOpen}
+                onClick={() => setExtensionsMenuOpen((open) => !open)}
+              >
+                <Plug size={14} />
+                <span>
+                  扩展与子代理
+                  {runOptions.enabledMcpTools.length + runOptions.enabledSubagents.length > 0
+                    ? ` · ${runOptions.enabledMcpTools.length + runOptions.enabledSubagents.length}`
+                    : ""}
+                </span>
+                <ChevronDown size={13} />
+              </button>
+              {extensionsMenuOpen ? (
+                <div className="extension-popover" role="dialog" aria-label="选择本轮扩展与子代理">
+                  <div className="extension-popover-head">
+                    <strong>本轮可用扩展与专家子代理</strong>
+                    <div className="memory-card-actions">
+                      <a href="#profile" onClick={() => setExtensionsMenuOpen(false)}>
+                        前往配置
+                      </a>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label="关闭扩展选择"
+                        onClick={() => setExtensionsMenuOpen(false)}
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="extension-popover-section">
+                    <small>专家子代理</small>
+                    {extensionTools?.subagents.filter((agent) => agent.enabled && !agent.deletedAt).length ? (
+                      extensionTools.subagents
+                        .filter((agent) => agent.enabled && !agent.deletedAt)
+                        .map((agent) => {
+                          const checked = runOptions.enabledSubagents.includes(agent.name);
+                          return (
+                            <label className="extension-popover-option" key={agent.name}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(event) => {
+                                  const next = event.target.checked
+                                    ? Array.from(new Set([...runOptions.enabledSubagents, agent.name]))
+                                    : runOptions.enabledSubagents.filter((item) => item !== agent.name);
+                                  setRunOptions((prev) => ({ ...prev, enabledSubagents: next }));
+                                }}
+                              />
+                              <div>
+                                <strong>{agent.displayName}</strong>
+                                <small>{agent.description}</small>
+                              </div>
+                            </label>
+                          );
+                        })
+                    ) : (
+                      <p className="muted">暂无已启用的子代理。</p>
+                    )}
+                  </div>
+                  <div className="extension-popover-section">
+                    <small>外部只读 MCP 工具</small>
+                    {extensionTools?.externalMcp.length ? (
+                      extensionTools.externalMcp.map((group) => (
+                        <div className="extension-popover-group" key={group.serverId}>
+                          <span>{group.displayName}</span>
+                          {group.tools.map((tool) => {
+                            const checked = runOptions.enabledMcpTools.includes(tool.fullName);
+                            return (
+                              <label className="extension-popover-option" key={tool.fullName}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(event) => {
+                                    const next = event.target.checked
+                                      ? Array.from(
+                                          new Set([...runOptions.enabledMcpTools, tool.fullName]),
+                                        )
+                                      : runOptions.enabledMcpTools.filter(
+                                          (item) => item !== tool.fullName,
+                                        );
+                                    setRunOptions((prev) => ({ ...prev, enabledMcpTools: next }));
+                                  }}
+                                />
+                                <div>
+                                  <strong>{tool.name}</strong>
+                                  {tool.description ? <small>{tool.description}</small> : null}
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ))
+                    ) : (
+                      <p className="muted">暂无已放行的外部只读 MCP 工具，可在「个人偏好 → MCP 与子代理」配置。</p>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
           <form className="composer" onSubmit={handleSubmit}>
             <textarea
               value={draft}

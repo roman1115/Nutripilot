@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { ErrorNotice, LoadingState, PageHeader, TagEditor } from "../../components/Common";
+import { ExtensionsPanel } from "./ExtensionsPanel";
 import {
   ApiError,
   createUserMemory,
@@ -91,6 +92,7 @@ function ProvenanceMeta({
 }
 
 export function ProfileView({ connection }: { connection: ConnectionState }) {
+  const [activeTab, setActiveTab] = useState<"memory" | "extensions">("memory");
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [baseline, setBaseline] = useState<UserProfile | null>(null);
   const [memories, setMemories] = useState<UserMemory[]>([]);
@@ -312,21 +314,50 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
       <PageHeader
         eyebrow="Preference memory"
         title="饮食偏好与记忆"
-        description="查看字段修改来源与并发版本，管理烹饪习惯与厨房设备等长期记忆，或恢复曾屏蔽的菜品。"
+        description="查看字段修改来源与并发版本，管理长期记忆、自定义只读 MCP 与专家子代理。"
         action={
-          <button
-            className="button button-secondary"
-            type="button"
-            onClick={() => void load()}
-            disabled={loading || connection === "checking"}
-          >
-            <RefreshCw size={16} className={loading ? "spin" : ""} />
-            刷新
-          </button>
+          activeTab === "memory" ? (
+            <button
+              className="button button-secondary"
+              type="button"
+              onClick={() => void load()}
+              disabled={loading || connection === "checking"}
+            >
+              <RefreshCw size={16} className={loading ? "spin" : ""} />
+              刷新
+            </button>
+          ) : undefined
         }
       />
 
-      {error ? <ErrorNotice message={error} /> : null}
+      <div className="profile-tabs" role="tablist" aria-label="个人偏好管理分区">
+        <button
+          id="profile-tab-memory"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "memory"}
+          className={`profile-tab${activeTab === "memory" ? " is-active" : ""}`}
+          onClick={() => setActiveTab("memory")}
+        >
+          饮食偏好与记忆
+        </button>
+        <button
+          id="profile-tab-extensions"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "extensions"}
+          className={`profile-tab${activeTab === "extensions" ? " is-active" : ""}`}
+          onClick={() => setActiveTab("extensions")}
+        >
+          MCP 与子代理
+        </button>
+      </div>
+
+      {activeTab === "extensions" ? (
+        <ExtensionsPanel connection={connection} />
+      ) : (
+        <>
+          {error ? <ErrorNotice message={error} /> : null}
       {conflictNotice ? (
         <div className="notice notice-warning profile-conflict-notice" role="alert">
           <ShieldAlert size={18} />
@@ -861,6 +892,8 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
           </section>
         </div>
       ) : null}
+        </>
+      )}
     </div>
   );
 }

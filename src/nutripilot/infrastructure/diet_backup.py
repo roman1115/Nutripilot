@@ -92,6 +92,8 @@ async def replay_deletions(
                     "personal_food": "personal_foods",
                     "personal_recipe": "personal_recipes",
                     "user_memory": "user_memories",
+                    "custom_mcp_server": "user_mcp_servers",
+                    "custom_subagent": "user_subagents",
                     "target": "nutrition_targets",
                 }[kind]
                 values = {

@@ -420,3 +420,12 @@ DIET_SCHEMA_V6: tuple[str, ...] = (
           ('log','draft','preview','plan','planned_meal','personal_food',
            'personal_recipe','target','user_memory'))""",
 )
+
+DIET_SCHEMA_V7: tuple[str, ...] = (
+    "ALTER TABLE diet_purge_tombstones "
+    "DROP CONSTRAINT IF EXISTS diet_purge_tombstones_entity_type_check",
+    """ALTER TABLE diet_purge_tombstones ADD CONSTRAINT diet_purge_tombstones_entity_type_check
+        CHECK(entity_type IN
+          ('log','draft','preview','plan','planned_meal','personal_food',
+           'personal_recipe','target','user_memory','custom_mcp_server','custom_subagent'))""",
+)

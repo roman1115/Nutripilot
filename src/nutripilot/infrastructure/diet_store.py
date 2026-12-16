@@ -414,10 +414,10 @@ class MemoryDietTransaction:
     async def purge_resource(self, ref: ResourceRef, now: datetime) -> list[UUID]:
         if ref.kind == "log":
             return await self.purge_log(ref.uuid, now)
-        if ref.kind == "user_memory":
-            self._data.tombstones[("user_memory", str(ref.id))] = PurgeTombstone(
+        if ref.kind in {"user_memory", "custom_mcp_server", "custom_subagent"}:
+            self._data.tombstones[(ref.kind, str(ref.id))] = PurgeTombstone(
                 user_id=self.state.user_id,
-                entity_type="user_memory",
+                entity_type=ref.kind,
                 entity_id=str(ref.id),
                 version=ref.version,
                 purged_at=now,
@@ -1354,6 +1354,57 @@ class PostgresDietTransaction:
             )
             await self.connection.execute(
                 text("DELETE FROM user_memories WHERE user_id=:owner AND id=:id"),
+                {"owner": self.state.user_id, "id": ref.uuid},
+            )
+            return []
+        if ref.kind in {"custom_mcp_server", "custom_subagent"}:
+            ext_table = (
+                "user_mcp_servers"
+                if ref.kind == "custom_mcp_server"
+                else "user_subagents"
+            )
+            ext_clause = (
+                "" if ref.kind == "custom_mcp_server" else "AND is_builtin_override = FALSE "
+            )
+            ext_label = (
+                "自定义 MCP 服务器" if ref.kind == "custom_mcp_server" else "自定义子代理"
+            )
+            row = (
+                await self.connection.execute(
+                    text(
+                        f"SELECT version, deleted_at FROM {ext_table} "
+                        f"WHERE user_id=:owner AND id=:id {ext_clause}FOR UPDATE"
+                    ),
+                    {"owner": self.state.user_id, "id": ref.uuid},
+                )
+            ).mappings().first()
+            if row is None:
+                return []
+            if int(row["version"]) != ref.version:
+                raise DietError("VERSION_CONFLICT", "Resource changed; review purge again.")
+            if row["deleted_at"] is None:
+                raise DietError(
+                    "PURGE_REQUIRES_DELETED",
+                    f"请先删除{ext_label}，再核对永久清除影响。",
+                )
+            await self.connection.execute(
+                text(
+                    "INSERT INTO diet_purge_tombstones"
+                    "(user_id,entity_type,entity_id,version,purged_at) "
+                    "VALUES (:owner,:kind,:id,:version,:now) ON CONFLICT DO NOTHING"
+                ),
+                {
+                    "owner": self.state.user_id,
+                    "kind": ref.kind,
+                    "id": str(ref.id),
+                    "version": ref.version,
+                    "now": now,
+                },
+            )
+            await self.connection.execute(
+                text(
+                    f"DELETE FROM {ext_table} WHERE user_id=:owner AND id=:id {ext_clause}"
+                ),
                 {"owner": self.state.user_id, "id": ref.uuid},
             )
             return []

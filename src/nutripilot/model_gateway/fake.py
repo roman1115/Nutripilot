@@ -63,6 +63,7 @@ class FakeModelGateway:
             "evaluation": self._evaluation,
             "memory_summary": self._memory_summary,
             "personal_meal": _fake_personal_meal_choices,
+            "subagent": self._subagent,
             "diet_planner": lambda _: {
                 "complete": True,
                 "tool_calls": [],
@@ -304,7 +305,7 @@ class FakeModelGateway:
                 "一天",
                 "一日",
             )
-        ):
+        ) and not any(word in message for word in ("采购清单", "备餐")):
             intent = Intent.MEAL_PLAN
             slots["plan_range"] = (
                 "one_day"
@@ -321,28 +322,41 @@ class FakeModelGateway:
             "不客气",
         }:
             intent = Intent.CONVERSATION
-        elif any(
-            term in message
-            for term in (
-                "为什么",
-                "区别",
-                "比较",
-                "怎么做才",
-                "烹饪技巧",
-                "失败补救",
-            )
-        ) and (
-            payload.get("discussed_meals")
-            or any(
+        elif (
+            any(
                 term in message
                 for term in (
-                    "鸡胸肉",
-                    "做菜",
-                    "烹饪",
-                    "食材",
-                    "第二个",
-                    "前两个",
+                    "为什么",
+                    "区别",
+                    "比较",
+                    "怎么做才",
+                    "烹饪技巧",
+                    "失败补救",
                 )
+            )
+            and (
+                payload.get("discussed_meals")
+                or any(
+                    term in message
+                    for term in (
+                        "鸡胸肉",
+                        "做菜",
+                        "烹饪",
+                        "食材",
+                        "第二个",
+                        "前两个",
+                    )
+                )
+            )
+        ) or any(
+            term in message
+            for term in (
+                "酸奶",
+                "配料表",
+                "采购清单",
+                "备餐",
+                "外食",
+                "调研",
             )
         ):
             intent = Intent.FOOD_QUESTION
@@ -619,6 +633,49 @@ class FakeModelGateway:
                     seen_fields.add(target_field)
                     operations.append({"field": target_field, "op": "add", "values": slots[key]})
                 arguments = {"operations": operations} if operations else {}
+        elif intent in {
+            Intent.FOOD_QUESTION.value,
+            Intent.NUTRITION_QUERY.value,
+            Intent.RECIPE_QUERY.value,
+        }:
+            available_names = {
+                item["function"]["name"] for item in (payload.get("available_tools") or [])
+            }
+            user_msg = str(payload.get("user_message", ""))
+            ext_called = any(
+                name in {"web_search", "deep_research"}
+                or name.startswith(("ext_mcp__", "subagent__"))
+                for name in called
+            )
+            if not ext_called:
+                subagents = sorted(n for n in available_names if n.startswith("subagent__"))
+                ext_mcps = sorted(n for n in available_names if n.startswith("ext_mcp__"))
+                if subagents:
+                    if (
+                        any(term in user_msg for term in ("采购", "备餐", "餐单"))
+                        and "subagent__meal_prep_advisor" in subagents
+                    ):
+                        next_tool = "subagent__meal_prep_advisor"
+                    elif "subagent__diet_researcher" in subagents:
+                        next_tool = "subagent__diet_researcher"
+                    else:
+                        next_tool = subagents[0]
+                    arguments = {"task": user_msg[:300]}
+                elif ext_mcps:
+                    next_tool = ext_mcps[0]
+                    arguments = (
+                        {"city": "上海"}
+                        if "weather" in next_tool
+                        else {"query": user_msg[:100]}
+                    )
+                elif "deep_research" in available_names and any(
+                    term in user_msg for term in ("深度", "对比", "研究", "调研")
+                ):
+                    next_tool = "deep_research"
+                    arguments = {"query": user_msg[:120], "depth": "standard"}
+                elif "web_search" in available_names:
+                    next_tool = "web_search"
+                    arguments = {"query": user_msg[:120], "max_results": 5}
 
         if next_tool is None:
             return {"complete": True, "tool_calls": [], "plan_summary": "所需信息已收集"}
@@ -645,6 +702,41 @@ class FakeModelGateway:
             message = str(payload.get("user_message", ""))
             discussed = payload.get("discussed_meals") or []
             sources = list((payload.get("available_sources") or {}).keys())[:12]
+            tool_results = list(payload.get("tool_results") or [])
+            ext_results = [
+                item
+                for item in tool_results
+                if item.get("status") == "success"
+                and (
+                    item.get("tool_name") in {"web_search", "deep_research"}
+                    or str(item.get("tool_name", "")).startswith(("ext_mcp__", "subagent__"))
+                )
+            ]
+            if ext_results:
+                parts: list[str] = []
+                for item in ext_results:
+                    data = item.get("data") or {}
+                    tname = str(item.get("tool_name", ""))
+                    if tname.startswith("subagent__"):
+                        parts.append(str(data.get("summary") or ""))
+                    elif tname in {"web_search", "deep_research"}:
+                        hits = data.get("hits") or []
+                        snippets = [
+                            f"- {h.get('title')}: {h.get('excerpt')}"
+                            for h in hits[:3]
+                            if isinstance(h, dict)
+                        ]
+                        if snippets:
+                            parts.append("\n".join(snippets))
+                    else:
+                        parts.append(f"外部只读工具 {tname} 返回：{str(data.get('result'))[:200]}")
+                body = "\n\n".join(p for p in parts if p) or "已整理相关外部检索参考。"
+                text = (
+                    f"{body}\n\n"
+                    "说明：以上内容包含来自网络搜索或外部只读扩展工具的参考信息（未核验），"
+                    "营养数据与过敏原请以权威资料及实物包装配料表为准。"
+                )
+                return {"response": {"message": text, "source_ids": sources}}
             if any(term in message for term in ("第二个", "第二道")):
                 text = (
                     f"第二道是{discussed[1]['name']}。我可以根据刚才的配方食材解释这个选择，"
@@ -682,6 +774,68 @@ class FakeModelGateway:
                 user_message=str(payload.get("user_message", "")),
             )
         return {"response": response.model_dump(include={"status", "message", "recommendations"})}
+
+    @staticmethod
+    def _subagent(payload: dict[str, Any]) -> dict[str, Any]:
+        task = str(payload.get("task", ""))
+        available = [
+            item["function"]["name"] for item in (payload.get("available_tools") or [])
+        ]
+        results = list(payload.get("tool_results") or [])
+        called = {str(item.get("tool_name", "")) for item in results}
+        if not called and available:
+            if "deep_research" in available and any(
+                t in task for t in ("对比", "调研", "深度", "研究")
+            ):
+                return {
+                    "done": False,
+                    "tool_calls": [
+                        {
+                            "name": "deep_research",
+                            "arguments": {"query": task[:120], "depth": "standard"},
+                        }
+                    ],
+                    "summary": "",
+                    "warnings": [],
+                }
+            if "web_search" in available:
+                return {
+                    "done": False,
+                    "tool_calls": [
+                        {"name": "web_search", "arguments": {"query": task[:120], "max_results": 5}}
+                    ],
+                    "summary": "",
+                    "warnings": [],
+                }
+            if "get_meal_plans" in available:
+                return {
+                    "done": False,
+                    "tool_calls": [{"name": "get_meal_plans", "arguments": {}}],
+                    "summary": "",
+                    "warnings": [],
+                }
+            ext_tool = next((n for n in available if n.startswith("ext_mcp__")), None)
+            if ext_tool:
+                args = {"city": "上海"} if "weather" in ext_tool else {"query": task[:100]}
+                return {
+                    "done": False,
+                    "tool_calls": [{"name": ext_tool, "arguments": args}],
+                    "summary": "",
+                    "warnings": [],
+                }
+            return {
+                "done": False,
+                "tool_calls": [{"name": available[0], "arguments": {}}],
+                "summary": "",
+                "warnings": [],
+            }
+        used = ", ".join(sorted(called)) or "无"
+        return {
+            "done": True,
+            "tool_calls": [],
+            "summary": f"专家子代理已完成只读核对与资料整理（使用工具：{used}）。",
+            "warnings": [],
+        }
 
     @staticmethod
     def _evaluation(payload: dict[str, Any]) -> dict[str, Any]:

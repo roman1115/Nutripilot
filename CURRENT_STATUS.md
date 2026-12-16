@@ -1,5 +1,13 @@
 # NutriPilot 当前状态
 
+## 联网研究、自定义只读 MCP 与专家子代理验收完成（E01–E05，2026-12-15）
+
+已完成[联网研究、自定义只读 MCP 与专家子代理设计基线](docs/web-research-mcp-subagents-design-2026-12-08.md)全部 **E01–E05** 工作包实现与验收（详见[验收报告](docs/web-research-mcp-subagents-acceptance-2026-12-15.md)）：
+- **后端与安全隔离**：AES-256-GCM 鉴权加密、SSRF 拦截、可插拔联网后端（`Tavily` + `Fake`）、自定义只读 Streamable HTTP MCP 发现/写工具拦截与 `ScopedToolResolver` 隔离、内置/自定义只读专家子代理与 `SubagentRunner`、`/api/v1/extensions/*`、`run_options` 透传、脱敏 ZIP 导出及 `DeletionJournal` / 墓碑防复活闭环。
+- **最新全量验证（最终后端代码定稿后）**：`ruff check .`、`MYPYPATH=src mypy --explicit-package-bases src/nutripilot apps`（155 文件无错）、`python docs/specs/check_diet_contract.py`（38 通过 / 23 拒绝 / 14 工具 / 17 动作）、以及隔离 PG（`nutripilot_test_0010`，Alembic `0010`）+ Redis + Qdrant 全量 `pytest` 共 **`1068 passed, 3 skipped, 0 failed`**。
+- **前端与受控真模型/实网联调**：`npm run typecheck` 与 `vite build`（1815 模块）通过；`verify_extensions_web.py` 与 `verify_profile_memory_web.py` 在 `1440x900` 与 `390x844` 双视口均通过且 0 `page_errors`；受控 `qwen-plus` + 本地 Streamable HTTP MCP 验证 `off` 默认关闭、委托 `subagent__diet_researcher` 及实时调用 `ext_mcp__seasonal__get_seasonal_produce`；补配 `.env` 密钥后完成实网 Tavily 直连（`search` 1.1s / 3 hits、`research` 2.7s / 3 hits）与 `qwen-plus` + `web_search` 端到端实测（`status=completed`，5 条 `web_unverified` 引用；`deep_research`+子代理成功触发工具后触发保守解释降级），`EXTENSIONS_SECRET_KEY` `v1:` 加解密闭环通过。
+- **边界与环境说明**：原始业务库 `nutripilot` 仍保持 `0007_diet_resource_purge` 且未受影响，现有 `8006`/`5178` 服务未做切换或重启。
+
 ## 长期画像与记忆管理第三站与整体验收完成（M01–M05，2026-12-07）
 
 - 按[长期画像与记忆管理设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M05 前端升级与整体验收**（至此 **M01–M05** 全部工作包交付完毕，L01–L12 验收通过；“独立过敏原资料与提醒”按约定继续后置，详见[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)）：
@@ -192,7 +200,7 @@
 | 本地验收完成（M01–M05，2026-12-07） | 长期画像与记忆管理 | 按[设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M01–M05** 全部工作包：Alembic `0009`、画像双版本/逐字段溯源/增量更新与发布前安全复核、菜品反馈撤销、`user_memories` 方案 B（CRUD/边界拦截/导出清除重放）、`memory_epoch` 逻辑遗忘与物理擦除重建、PG + Qdrant `chat_memory_{provider}` 混合历史召回与降级、前端 `#profile`/`#chat`/`#diet` 升级；L01–L12 验收（全量+定向后端、Playwright 双视口及真实 `qwen-plus` + `BAAI/bge-m3` 六场景小样本）全部通过，独立过敏原资料与提醒继续后置。[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)。 |
 | 阶段验收通过（持续优化） | 回答质量 | 已完成 `recommendation-v61` 与确定性规则误伤修复、配方版本透传，真实 `qwen-plus` 12 轮矩阵 12/12 完成、18 轮自然对话 17/18 通过（1 项触发安全红线降级保留），2026-11-29 xerina 确认阶段验收通过；后续结合离线评测持续优化。[专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。 |
 | 已明确后置 | 独立过敏原资料与提醒 | 已有过敏原过滤及个人食物的过敏原事实；独立资料维护和新增提醒机制仍待做，不能重复算作现有过滤未实现。 |
-| 待明确场景 | 联网研究、自定义Agent/MCP | 已有开发侧MCP接入；面向用户的联网研究及自定义工具配置需另行设计。已有Trace和评测，统计监控按实际缺口补充。 |
+| 已实现并验收（E01–E05，2026-12-15，含实网 Tavily 验证） | 联网研究、自定义只读 MCP 与专家子代理 | 按[设计基线](docs/web-research-mcp-subagents-design-2026-12-08.md)完成 **E01–E05** 全量实现与验收（详见[验收报告](docs/web-research-mcp-subagents-acceptance-2026-12-15.md)）：`ruff` / `mypy` / 饮食契约校验通过，全量后端测试 `1068 passed, 3 skipped, 0 failed`（隔离库 `nutripilot_test_0010`），前端 `typecheck` / `vite build` 及 `verify_extensions_web.py`、`verify_profile_memory_web.py` 双视口（`1440x900`、`390x844`）通过；受控 `qwen-plus` + Streamable HTTP MCP 与实网 Tavily（直连 `search`/`research` 及端到端 `web_search` 5 条 `web_unverified` 引用通过，`deep_research`+子代理调用后触发保守降级）完成联调。 |
 | 上线前待完成，当前不部署 | 账户体系与正式部署 | 注册登录、账户恢复/注销、原业务数据迁移切换、部署加密/异机备份及30天实际销毁等另行交付；本地固定账号不替代公开账户体系。 |
 
 饮食管理既有完成范围及证据以下方验收记录为准。

@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import inspect
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -68,12 +69,25 @@ class ToolExecutor:
         call: ToolCall,
         context: ToolContext,
         state: ToolExecutionState | None = None,
+        *,
+        scoped_tools: Mapping[str, ToolDefinition] | None = None,
     ) -> ToolResult:
         state = state or ToolExecutionState()
         started = time.monotonic()
         definition = self.registry.get(call.name)
+        from_scoped = False
+        if definition is None and scoped_tools is not None:
+            definition = scoped_tools.get(call.name)
+            from_scoped = definition is not None
         if definition is None:
             return self._error(call, "TOOL_NOT_FOUND", "The requested tool is not available.")
+        if from_scoped and definition.access is not ToolAccess.READ:
+            return self._error(
+                call,
+                "PERMISSION_DENIED",
+                "Scoped extension tools must be strictly read-only.",
+                definition=definition,
+            )
 
         if definition.private_arguments and len(call.model_dump_json().encode()) > 32 * 1024:
             return self._error(call, "REQUEST_TOO_LARGE", "Tool input exceeds 32KiB.")
@@ -199,11 +213,13 @@ class ToolExecutor:
         calls: list[ToolCall],
         context: ToolContext,
         state: ToolExecutionState | None = None,
+        *,
+        scoped_tools: Mapping[str, ToolDefinition] | None = None,
     ) -> list[ToolResult]:
         execution_state = state or ToolExecutionState()
         results: list[ToolResult] = []
         for call in calls:
-            result = await self.execute(call, context, execution_state)
+            result = await self.execute(call, context, execution_state, scoped_tools=scoped_tools)
             results.append(result)
             if result.status in {
                 ToolStatus.CONFIRMATION_REQUIRED,

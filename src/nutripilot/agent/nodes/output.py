@@ -110,10 +110,16 @@ class OutputGuardNode:
             approved = apply_approved_answer(guarded, state.get("approved_answer"))
             prose_applied = approved is not guarded
             guarded = approved
-            has_personal_recipe = any(
-                c.source_type == "personal_recipe" for c in guarded.citations
+            has_unverified_sources = any(
+                c.source_type == "personal_recipe"
+                or c.trust_level in {"web_unverified", "external_mcp_unverified"}
+                for c in guarded.citations
             ) or any(
-                result.get("tool_name") in {"get_personal_recipe", "search_personal_recipes"}
+                (
+                    result.get("tool_name") in {"get_personal_recipe", "search_personal_recipes"}
+                    or result.get("tool_name") in {"web_search", "deep_research"}
+                    or str(result.get("tool_name", "")).startswith(("ext_mcp__", "subagent__"))
+                )
                 and result.get("status") == "success"
                 for result in state.get("tool_results", [])
             )
@@ -124,7 +130,7 @@ class OutputGuardNode:
                     state.get("dietary_constraints", {}).get("allergens"),
                     state.get("dietary_constraints", {}).get("excluded_ingredients"),
                 ) if prose_applied else [],
-                forbid_allergen_free_claim=has_personal_recipe,
+                forbid_allergen_free_claim=has_unverified_sources,
             )
             flags = list(dict.fromkeys([*flags, *prose_flags]))
         phase = Phase.BLOCKED if guarded.status == "blocked" else Phase.COMPLETED

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import date
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -19,12 +19,18 @@ from nutripilot.agent.planning import PlanBuilder, PlanBuildError, candidate_mea
 from nutripilot.agent.state import AgentState
 from nutripilot.domain.enums import Intent, Phase
 from nutripilot.domain.execution import ExecutionOwnershipLost
+from nutripilot.domain.extensions import RunOptions
 from nutripilot.memory.context import conversation_context
 from nutripilot.model_gateway import ModelGateway, ModelUsage
 from nutripilot.model_gateway.budget import ExecutionLimitExceeded
 from nutripilot.safety import merge_dietary_terms
 from nutripilot.tools import ToolCall, ToolRegistry
+from nutripilot.tools.models import ToolDefinition
 from nutripilot.tracing import TraceRecorder
+
+if TYPE_CHECKING:
+    from nutripilot.agent.subagents.runner import SubagentRunner
+    from nutripilot.tools.external_mcp.resolver import ScopedToolResolver
 
 _TOOLS_BY_INTENT: dict[str, set[str]] = {
     Intent.MEAL_RECOMMENDATION.value: {
@@ -61,6 +67,16 @@ _TOOLS_BY_INTENT: dict[str, set[str]] = {
     Intent.PROFILE_UPDATE.value: {"update_user_profile", "manage_user_memory"},
 }
 
+_EXTENSION_ELIGIBLE_INTENTS: frozenset[str] = frozenset(
+    {
+        Intent.FOOD_QUESTION.value,
+        Intent.NUTRITION_QUERY.value,
+        Intent.RECIPE_QUERY.value,
+        Intent.MEAL_RECOMMENDATION.value,
+        Intent.MEAL_ADJUSTMENT.value,
+    }
+)
+
 
 def _prefers_personal_recipe(message: str) -> bool:
     return any(
@@ -71,7 +87,7 @@ def _prefers_personal_recipe(message: str) -> bool:
 
 class PlannerAgent:
     name = "PlannerAgent"
-    prompt_version = "planner-v20"
+    prompt_version = "planner-v21"
     system_prompt = (
         "你是工具规划 Worker。根据结构化状态选择白名单工具；一次只生成必要调用，"
         "不得虚构工具，不得决定图路由或绕过写操作确认。对于推荐、调整或计划，"
@@ -111,6 +127,8 @@ class PlannerAgent:
         "（add/remove/clear/set），避免整列覆写丢项；"
         "烹饪习惯、厨具设备、家庭就餐人数或作息等跨会话习惯优先调用 manage_user_memory，"
         "严禁把过敏原、疾病或热量营养目标写入 manage_user_memory。"
+        "仅当 available_tools 中出现 web_search、deep_research、ext_mcp__* 或 "
+        "subagent__* 时才可按需调用只读外部参考或专家子代理；外部结果不替代站内写确认。"
     )
     reads = frozenset({"intent", "slots", "tool_results", "candidate_ids"})
     writes = frozenset({"execution_plan", "pending_tool_calls"})
@@ -120,10 +138,15 @@ class PlannerAgent:
         gateway: ModelGateway,
         recorder: TraceRecorder,
         registry: ToolRegistry,
+        *,
+        scoped_resolver: ScopedToolResolver | None = None,
+        subagent_runner: SubagentRunner | None = None,
     ) -> None:
         self.gateway = gateway
         self.recorder = recorder
         self.registry = registry
+        self.scoped_resolver = scoped_resolver
+        self.subagent_runner = subagent_runner
 
     async def run(self, state: AgentState) -> dict[str, Any]:
         started = time.monotonic()
@@ -136,7 +159,31 @@ class PlannerAgent:
             return self._update(state, PlannerOutput(
                 complete=True, plan_summary="候选已取得，由回答Agent结合本轮目标选择。",
             ))
-        allowed_tools = _TOOLS_BY_INTENT.get(intent, set())
+        base_allowed = _TOOLS_BY_INTENT.get(intent, set())
+        scoped_tools = await self._resolve_scoped_tools(state, intent)
+        allowed_tools = set(base_allowed) | set(scoped_tools)
+        available_tools = self.registry.planner_schemas(base_allowed)
+        for name in sorted(scoped_tools):
+            if name in self.registry:
+                continue
+            defn = scoped_tools[name]
+            available_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": defn.name,
+                        "description": defn.description,
+                        "parameters": defn.json_schema(),
+                    },
+                    "metadata": {
+                        "access": defn.access.value,
+                        "source": defn.source,
+                        "schema_version": defn.schema_version,
+                        "implementation_version": defn.implementation_version,
+                        "requires_confirmation": defn.requires_confirmation,
+                    },
+                }
+            )
         payload = {
             "intent": intent,
             "slots": state.get("slots", {}),
@@ -145,7 +192,7 @@ class PlannerAgent:
             "turn_id": state["turn_id"],
             "user_message": state["user_message"],
             "current_date": state["current_date"],
-            "available_tools": self.registry.planner_schemas(allowed_tools),
+            "available_tools": available_tools,
             "answer_task": state.get("answer_task", {}),
             **conversation_context(state),
             "conversation_evidence": answer_evidence(
@@ -203,7 +250,7 @@ class PlannerAgent:
                     query is None or (isinstance(query, str) and not query.strip())
                 ):
                     call.arguments["query"] = state["user_message"].strip()[:500] or "菜品推荐"
-            self._validate_tool_plan(output, allowed_tools)
+            self._validate_tool_plan(output, allowed_tools, scoped_tools=scoped_tools)
             record_worker_event(
                 self.recorder,
                 state,
@@ -252,17 +299,49 @@ class PlannerAgent:
             update["fallback_events"] = fallback_update(state, self.name, "MODEL_OR_SCHEMA_ERROR")
             return update
 
+    async def _resolve_scoped_tools(
+        self, state: AgentState, intent: str
+    ) -> dict[str, ToolDefinition]:
+        if intent not in _EXTENSION_ELIGIBLE_INTENTS:
+            return {}
+        raw_options = state.get("run_options")
+        if not raw_options:
+            return {}
+        run_options = RunOptions.model_validate(raw_options)
+        scoped: dict[str, ToolDefinition] = {}
+        if self.scoped_resolver is not None:
+            scoped.update(
+                await self.scoped_resolver.resolve_tools(
+                    user_id=state["user_id"], run_options=run_options
+                )
+            )
+        if self.subagent_runner is not None:
+            scoped.update(
+                await self.subagent_runner.resolve_tools(
+                    user_id=state["user_id"], run_options=run_options, state=state
+                )
+            )
+        return scoped
+
     def _validate_tool_plan(
         self,
         output: PlannerOutput,
         allowed_tools: set[str],
+        *,
+        scoped_tools: dict[str, ToolDefinition] | None = None,
     ) -> None:
         for call in output.tool_calls:
-            if call.name not in allowed_tools or call.name not in self.registry:
+            if call.name not in allowed_tools:
                 raise ValueError(
                     f"Planner selected a tool outside the intent allowlist: {call.name}"
                 )
-            definition = self.registry.require(call.name)
+            definition = self.registry.get(call.name) or (
+                scoped_tools.get(call.name) if scoped_tools else None
+            )
+            if definition is None:
+                raise ValueError(
+                    f"Planner selected a tool outside the intent allowlist: {call.name}"
+                )
             definition.arguments_model.model_validate(call.arguments)
 
     def _update(self, state: AgentState, output: PlannerOutput) -> dict[str, Any]:

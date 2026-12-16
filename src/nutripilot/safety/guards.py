@@ -152,7 +152,7 @@ class OutputGuard:
                 message="这段回答包含与已记录过敏或忌口冲突的食材，已停止展示，请勿照做。",
             ), flags
         if forbid_allergen_free_claim and re.search(
-            r"(?:不含|没有|无)(?:任何|常见|已知)?过敏原", prose
+            r"(?:不含|没有|无)(?:任何|常见|已知){0,3}过敏原", prose
         ):
             flags.append("ALLERGEN_ABSENCE_NOT_VERIFIED")
             return FinalResponse(

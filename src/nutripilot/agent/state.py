@@ -80,6 +80,8 @@ class AgentState(TypedDict, total=False):
     final_response: dict[str, Any] | None
     error: dict[str, Any] | None
     plan_quality: dict[str, Any] | None
+    run_options: dict[str, Any]
+    subagent_traces: list[dict[str, Any]]
 
 
 def new_agent_state(
@@ -154,6 +156,8 @@ def new_agent_state(
         final_response=None,
         error=None,
         plan_quality=None,
+        run_options={"web_research_mode": "off", "enabled_mcp_tools": [], "enabled_subagents": []},
+        subagent_traces=[],
     )
 
 
