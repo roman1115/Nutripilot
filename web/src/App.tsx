@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  BookOpen,
   CalendarDays,
   FlaskConical,
   Salad,
@@ -18,11 +19,15 @@ import { EvaluationView } from "./features/evaluations/EvaluationView";
 import { MealPlansView } from "./features/plans/MealPlansView";
 import { ProfileView } from "./features/profile/ProfileView";
 import { TraceView } from "./features/traces/TraceView";
+import { DietView } from "./features/diet/DietView";
+import { PersonalRecipesView } from "./features/diet/PersonalRecipesView";
 import { API_BASE_URL, authenticateAccessToken, checkHealth } from "./lib/api";
 import type { ConnectionState, RuntimeStatus, ViewKey } from "./types";
 
 const navigation = [
   { key: "chat" as const, label: "对话", icon: MessageSquareText },
+  { key: "diet" as const, label: "饮食记录", icon: Salad },
+  { key: "recipes" as const, label: "私人食谱", icon: BookOpen },
   { key: "profile" as const, label: "饮食偏好", icon: UserRound },
   { key: "plans" as const, label: "饮食计划", icon: CalendarDays },
   { key: "traces" as const, label: "执行记录", icon: Activity },
@@ -31,6 +36,8 @@ const navigation = [
 
 const viewTitles: Record<ViewKey, string> = {
   chat: "饮食对话",
+  diet: "饮食记录",
+  recipes: "私人食谱",
   profile: "饮食偏好",
   plans: "饮食计划",
   traces: "调用链回放",
@@ -106,6 +113,10 @@ export default function App() {
 
   const currentView = useMemo(() => {
     switch (view) {
+      case "diet":
+        return <DietView connection={connection} />;
+      case "recipes":
+        return <PersonalRecipesView connection={connection} />;
       case "profile":
         return <ProfileView connection={connection} />;
       case "plans":
@@ -159,7 +170,7 @@ export default function App() {
             <nav aria-label="主导航">
               <div className="nav-list">
                 <p className="nav-label">我的日常</p>
-                {navigation.slice(0, 3).map((item) => {
+                {navigation.slice(0, 4).map((item) => {
                   const Icon = item.icon;
                   return <button className={`nav-item${view === item.key ? " is-active" : ""}`}
                     key={item.key} type="button" onClick={() => navigate(item.key)}
@@ -170,7 +181,7 @@ export default function App() {
               </div>
               <div className="nav-list nav-tools">
                 <p className="nav-label">开发工具</p>
-                {navigation.slice(3).map((item) => {
+                {navigation.slice(4).map((item) => {
                   const Icon = item.icon;
                   return <button className={`nav-item${view === item.key ? " is-active" : ""}`}
                     key={item.key} type="button" onClick={() => navigate(item.key)}

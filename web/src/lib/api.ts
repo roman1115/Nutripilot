@@ -3,12 +3,18 @@ import type {
   ConversationSummary,
   EvaluationRun,
   FeedbackType,
+  FieldProvenance,
   MealFeedback,
   MealPlan,
   MealPlanItem,
+  MemoryCategory,
+  MemoryStatus,
+  ProfileSourceKind,
   RuntimeStatus,
+  ThreadMemoryState,
   TraceEvent,
   TraceRun,
+  UserMemory,
   UserProfile,
 } from "../types";
 import { asArray, asRecord, firstNumber, firstString, normalizeNutrientRanges } from "./format";
@@ -67,6 +73,15 @@ function baseHeaders(): HeadersInit {
   };
 }
 
+export async function privateResponse(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(baseHeaders());
+  if (init.body instanceof FormData) headers.delete("Content-Type");
+  new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+  const response = await fetch(endpoint(path), { ...init, headers });
+  if (!response.ok) throw await readError(response);
+  return response;
+}
+
 async function readError(response: Response): Promise<ApiError> {
   let details: unknown;
   try {
@@ -75,8 +90,9 @@ async function readError(response: Response): Promise<ApiError> {
     details = await response.text().catch(() => undefined);
   }
   const record = asRecord(details);
+  const structuredDetail = asRecord(record.detail);
   const message =
-    firstString(record.detail, record.message, record.error) ||
+    firstString(record.detail, structuredDetail.message, record.message, record.error) ||
     `请求失败（HTTP ${response.status}）`;
   return new ApiError(message, response.status, details);
 }
@@ -164,9 +180,10 @@ function parseSseBlock(block: string): ChatStreamEvent | null {
     // Token streams may intentionally send plain text.
   }
   const record = asRecord(parsed);
+  const payloadType = firstString(record.type, record.event);
   return {
     id,
-    type: firstString(record.type, record.event, eventName) || "message",
+    type: (eventName !== "message" ? eventName : payloadType) || "message",
     data: Object.keys(record).length ? record : { content: String(parsed) },
     rawEvent: eventName,
   };
@@ -220,11 +237,15 @@ export async function submitChat(
 
 export async function submitConfirmation(
   threadId: string, approved: boolean, confirmationId: string, requestId: string,
+  preview?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   return apiRequest(`/api/v1/threads/${encodeURIComponent(threadId)}/confirm`, {
     method: "POST",
     body: JSON.stringify({
       approved, confirmation_id: confirmationId, request_id: requestId,
+      ...(confirmationId.startsWith("diet:") ? {
+        preview_version: preview?.preview_version, content_hash: preview?.content_hash,
+      } : {}),
     }),
   });
 }
@@ -238,7 +259,13 @@ export async function subscribeRun(
     try {
       const response = await fetch(endpoint(
         `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}`,
-      ), { headers: baseHeaders(), signal });
+      ), {
+        headers: {
+          ...baseHeaders(),
+          ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
+        },
+        signal,
+      });
       if (!response.ok) throw await readError(response);
       let finished = false;
       await consumeSse(response, (event) => {
@@ -356,6 +383,18 @@ function stringList(...values: unknown[]): string[] {
 
 export function normalizeProfile(value: unknown): UserProfile {
   const source = asRecord(unwrap(value));
+  const rawMeta = asRecord(source.field_metadata);
+  const fieldMetadata: Record<string, FieldProvenance> = {};
+  for (const [key, entry] of Object.entries(rawMeta)) {
+    const item = asRecord(entry);
+    fieldMetadata[key] = {
+      sourceKind: (firstString(item.source_kind) as ProfileSourceKind | undefined) ?? "legacy",
+      sourceThreadId: firstString(item.source_thread_id),
+      sourceMessageId: firstString(item.source_message_id),
+      updatedAt: firstString(item.updated_at),
+      fieldVersion: firstNumber(item.field_version) ?? 1,
+    };
+  }
   return {
     id: (source.id as string | number | undefined) ?? (source.user_id as string | number | undefined),
     displayName: firstString(source.display_name, source.name, source.nickname) || "",
@@ -368,6 +407,9 @@ export function normalizeProfile(value: unknown): UserProfile {
     dailyCalorieTarget: firstNumber(source.daily_calorie_target, source.calorie_target),
     dailyProteinTarget: firstNumber(source.daily_protein_target_g),
     location: firstString(source.location, source.city) || "",
+    profileVersion: firstNumber(source.profile_version),
+    safetyVersion: firstNumber(source.safety_version),
+    fieldMetadata,
     updatedAt: firstString(source.updated_at),
   };
 }
@@ -379,7 +421,10 @@ export async function getProfile(): Promise<UserProfile> {
 export async function updateProfile(profile: UserProfile): Promise<UserProfile> {
   const value = await apiRequest<unknown>("/api/v1/profile", {
     method: "PUT",
-    headers: { "Idempotency-Key": crypto.randomUUID() },
+    headers: {
+      "Idempotency-Key": crypto.randomUUID(),
+      ...(profile.profileVersion !== undefined ? { "If-Match": `"${profile.profileVersion}"` } : {}),
+    },
     body: JSON.stringify({
       goals: profile.goals,
       tastes: profile.tastes,
@@ -388,9 +433,8 @@ export async function updateProfile(profile: UserProfile): Promise<UserProfile> 
       avoidances: profile.avoidances,
       allergens: profile.allergens,
       dietary_restrictions: profile.dietaryRestrictions,
-      daily_calorie_target: profile.dailyCalorieTarget ?? null,
-      daily_protein_target_g: profile.dailyProteinTarget ?? null,
       location: profile.location || undefined,
+      ...(profile.profileVersion !== undefined ? { expected_version: profile.profileVersion } : {}),
     }),
   });
   return normalizeProfile(value);
@@ -555,11 +599,193 @@ function normalizeFeedback(value: unknown, mealId: number, feedbackType: Feedbac
   return {
     id: String(source.id ?? crypto.randomUUID()),
     mealId: firstNumber(source.meal_id) ?? mealId,
+    mealName: firstString(source.meal_name),
     feedbackType: (firstString(source.feedback_type) as FeedbackType | undefined) ?? feedbackType,
     rating: firstNumber(source.rating),
     reason: firstString(source.reason),
     createdAt: firstString(source.created_at),
+    revokedAt: firstString(source.revoked_at),
+    revokedReason: firstString(source.revoked_reason),
   };
+}
+
+export async function getFeedbackList(): Promise<MealFeedback[]> {
+  const items = await apiRequest<Array<Record<string, unknown>>>("/api/v1/feedback");
+  return asArray(items).map((item) => {
+    const rec = asRecord(item);
+    return normalizeFeedback(
+      rec,
+      firstNumber(rec.meal_id) ?? 0,
+      (firstString(rec.feedback_type) as FeedbackType | undefined) ?? "dislike",
+    );
+  });
+}
+
+export async function revokeFeedback(feedbackId: string, reason?: string): Promise<MealFeedback> {
+  const query = reason?.trim() ? `?reason=${encodeURIComponent(reason.trim())}` : "";
+  const value = await apiRequest<Record<string, unknown>>(
+    `/api/v1/feedback/${encodeURIComponent(feedbackId)}/revoke${query}`,
+    { method: "POST" },
+  );
+  return normalizeFeedback(value, firstNumber(value.meal_id) ?? 0, "dislike");
+}
+
+function normalizeMemory(value: unknown): UserMemory {
+  const source = asRecord(unwrap(value));
+  return {
+    id: String(source.id),
+    userId: firstNumber(source.user_id) ?? activeUserId(),
+    category: (firstString(source.category) as MemoryCategory | undefined) ?? "cooking_habit",
+    content: firstString(source.content) || "",
+    status: (firstString(source.status) as MemoryStatus | undefined) ?? "active",
+    supersedesId: firstString(source.supersedes_id),
+    sourceKind: source.source_kind === "chat_confirmed" ? "chat_confirmed" : "ui_manual",
+    sourceThreadId: firstString(source.source_thread_id),
+    sourceMessageId: firstString(source.source_message_id),
+    version: firstNumber(source.version) ?? 1,
+    createdAt: firstString(source.created_at) || "",
+    updatedAt: firstString(source.updated_at) || "",
+    deletedAt: firstString(source.deleted_at),
+  };
+}
+
+export async function getUserMemories(options?: {
+  category?: MemoryCategory;
+  includeSuperseded?: boolean;
+  includeDeleted?: boolean;
+  query?: string;
+}): Promise<UserMemory[]> {
+  const params = new URLSearchParams();
+  if (options?.category) params.set("category", options.category);
+  if (options?.includeSuperseded) params.set("include_superseded", "true");
+  if (options?.includeDeleted) params.set("include_deleted", "true");
+  if (options?.query?.trim()) params.set("query", options.query.trim());
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  const items = await apiRequest<Array<Record<string, unknown>>>(`/api/v1/memories${suffix}`);
+  return asArray(items).map(normalizeMemory);
+}
+
+export async function createUserMemory(input: {
+  category: MemoryCategory;
+  content: string;
+  supersedesId?: string;
+}): Promise<UserMemory> {
+  const value = await apiRequest<unknown>("/api/v1/memories", {
+    method: "POST",
+    body: JSON.stringify({
+      category: input.category,
+      content: input.content,
+      ...(input.supersedesId ? { supersedes_id: input.supersedesId } : {}),
+    }),
+  });
+  return normalizeMemory(value);
+}
+
+export async function updateUserMemory(
+  memoryId: string,
+  input: { category?: MemoryCategory; content?: string; expectedVersion?: number },
+): Promise<UserMemory> {
+  const value = await apiRequest<unknown>(`/api/v1/memories/${encodeURIComponent(memoryId)}`, {
+    method: "PATCH",
+    headers: input.expectedVersion !== undefined ? { "If-Match": `"${input.expectedVersion}"` } : {},
+    body: JSON.stringify({
+      ...(input.category ? { category: input.category } : {}),
+      ...(input.content !== undefined ? { content: input.content } : {}),
+      ...(input.expectedVersion !== undefined ? { expected_version: input.expectedVersion } : {}),
+    }),
+  });
+  return normalizeMemory(value);
+}
+
+export async function deleteUserMemory(memoryId: string, expectedVersion?: number): Promise<UserMemory> {
+  const value = await apiRequest<unknown>(`/api/v1/memories/${encodeURIComponent(memoryId)}`, {
+    method: "DELETE",
+    headers: expectedVersion !== undefined ? { "If-Match": `"${expectedVersion}"` } : {},
+  });
+  return normalizeMemory(value);
+}
+
+export async function restoreUserMemory(memoryId: string): Promise<UserMemory> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/memories/${encodeURIComponent(memoryId)}/restore`,
+    { method: "POST" },
+  );
+  return normalizeMemory(value);
+}
+
+function normalizeThreadMemory(value: unknown): ThreadMemoryState {
+  const source = asRecord(unwrap(value));
+  const summary = asRecord(source.summary);
+  const entries = asArray(summary.entries).map((entry) => {
+    const rec = asRecord(entry);
+    return {
+      kind: (firstString(rec.kind) as ThreadMemoryState["summary"]["entries"][number]["kind"] | undefined) ?? "user",
+      text: firstString(rec.text) || "",
+      sourceMessageIds: stringList(rec.source_message_ids),
+    };
+  });
+  const turns = asArray(source.turns).map((turn) => {
+    const rec = asRecord(turn);
+    return {
+      turnId: String(rec.turn_id),
+      userExcerpt: firstString(rec.user_excerpt) || "",
+      assistantExcerpt: firstString(rec.assistant_excerpt) || "",
+      createdAt: firstString(rec.created_at) || "",
+      forgotten: rec.forgotten === true,
+      messageIds: stringList(rec.message_ids),
+    };
+  });
+  return {
+    threadId: firstString(source.thread_id) || "",
+    memoryEpoch: firstNumber(source.memory_epoch) ?? 1,
+    rebuildRequired: source.rebuild_required === true,
+    summary: {
+      version: firstNumber(summary.version),
+      entries,
+      stale: summary.stale === true,
+    },
+    forgottenTurnIds: stringList(source.forgotten_turn_ids),
+    forgottenMessageIds: stringList(source.forgotten_message_ids),
+    turns,
+  };
+}
+
+export async function getThreadMemory(threadId: string): Promise<ThreadMemoryState> {
+  return normalizeThreadMemory(
+    await apiRequest<unknown>(`/api/v1/chat/threads/${encodeURIComponent(threadId)}/memory`),
+  );
+}
+
+export async function forgetThreadTurns(
+  threadId: string,
+  input: { turnIds?: string[]; messageIds?: string[]; resetSummary?: boolean; reason?: string },
+): Promise<ThreadMemoryState> {
+  return normalizeThreadMemory(
+    await apiRequest<unknown>(`/api/v1/chat/threads/${encodeURIComponent(threadId)}/memory/forget`, {
+      method: "POST",
+      body: JSON.stringify({
+        turn_ids: input.turnIds || [],
+        message_ids: input.messageIds || [],
+        reset_summary: input.resetSummary === true,
+        ...(input.reason ? { reason: input.reason } : {}),
+      }),
+    }),
+  );
+}
+
+export async function purgeThreadTurns(
+  threadId: string,
+  input: { turnIds: string[]; reason?: string },
+): Promise<ThreadMemoryState> {
+  return normalizeThreadMemory(
+    await apiRequest<unknown>(`/api/v1/chat/threads/${encodeURIComponent(threadId)}/memory/purge-turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        turn_ids: input.turnIds,
+        ...(input.reason ? { reason: input.reason } : {}),
+      }),
+    }),
+  );
 }
 
 export async function submitMealFeedback(input: {

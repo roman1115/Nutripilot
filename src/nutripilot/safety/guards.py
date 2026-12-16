@@ -27,7 +27,7 @@ CHICKEN_SAFETY_REFERENCE = {
 
 _ALLERGEN_SPLIT_RE = re.compile(r"[、，,/]|(?:和|及|与)")
 _EXPLICIT_ALLERGY_RE = re.compile(
-    r"(?:我|本人)?对(?:吃|食用)?(?P<items>[\u4e00-\u9fffa-z0-9、，,/和及与]{1,30}?)"
+    r"(?:我|本人|你|您)?(?:对(?:吃|食用)?|有)(?P<items>[\u4e00-\u9fffa-z0-9、，,/和及与]{1,30}?)"
     r"(?:会|容易|可能)?过敏",
     re.IGNORECASE,
 )
@@ -117,6 +117,7 @@ class OutputGuard:
         allowed_meal_ids: set[int],
         forbidden_meal_ids: set[int] | None = None,
         dietary_exclusions: list[str] | None = None,
+        forbid_allergen_free_claim: bool = False,
     ) -> tuple[FinalResponse, list[str]]:
         flags: list[str] = []
         forbidden_meal_ids = forbidden_meal_ids or set()
@@ -149,6 +150,15 @@ class OutputGuard:
             return FinalResponse(
                 status="blocked",
                 message="这段回答包含与已记录过敏或忌口冲突的食材，已停止展示，请勿照做。",
+            ), flags
+        if forbid_allergen_free_claim and re.search(
+            r"(?:不含|没有|无)(?:任何|常见|已知)?过敏原", prose
+        ):
+            flags.append("ALLERGEN_ABSENCE_NOT_VERIFIED")
+            return FinalResponse(
+                status="blocked",
+                message="未核验配料不能保证不含过敏原，请仔细核对实际配料及交叉接触风险。",
+                warnings=list(response.warnings),
             ), flags
         warnings = list(response.warnings)
         if safety_items_removed:
@@ -195,19 +205,35 @@ def dietary_prose_conflicts(text: str, exclusions: list[str]) -> list[str]:
                 continue
             # shortcut: detects explicit instructions, not every semantic paraphrase.
             uses = re.finditer(
-                r"(?:加入|添加|撒上|撒|拌入|淋入|使用|用|吃|加|放)\s*"
-                r"(?:(?:少许|适量|少量|一些|一点|些|点)\s*)?"
-                + re.escape(term), clause, re.IGNORECASE,
+                r"(?:加入|添加|撒上|撒|拌入|淋入|选用|使用|用|吃|加|放)\s*"
+                r"(?:(?:少许|适量|少量|一些|一点|些|点|不含|无|不加|未加|跳过)\s*)?"
+                r"(?:(?:含|带有)?的\s*)?"
+                + re.escape(term),
+                clause,
+                re.IGNORECASE,
             )
-            explicit_use = any(
-                not re.search(
-                    r"(?:不|勿|不能|不可|不要|避免|省略|去掉)\s*$", clause[:use.start()],
-                )
-                for use in uses
-            )
+            explicit_use = False
+            for use in uses:
+                prefix = clause[: use.start()]
+                matched = use.group(0)
+                if re.search(
+                    r"(?:不|勿|未|并未|没有|没|不能|不可|不要|无需|不用|避免|省略|去掉|禁止|禁用|忌用|切勿|别)\s*$",
+                    prefix,
+                ):
+                    continue
+                if re.search(r"(?:不含|无|不加|未加|跳过)", matched):
+                    continue
+                if re.search(
+                    r"(?:避免(?:选用|使用|加入|添加|食用|放入)|勿用|切勿使用)"
+                    r"[^，,]*$",
+                    prefix,
+                ) and not re.search(r"(?:但|但是|不过|却|可以|可|改用)", prefix):
+                    continue
+                explicit_use = True
+                break
             ingredient_entry = bool(re.match(
                 r"\s*[-*]\s*" + re.escape(term), clause, re.IGNORECASE,
-            )) and not re.search(r"不|勿|避免|省略|去掉|过敏", clause)
+            )) and not re.search(r"不|勿|未|避免|省略|去掉|排除|忌口|禁用|禁食|不含|过敏", clause)
             if explicit_use or ingredient_entry:
                 conflicts.append(term)
     return list(dict.fromkeys(conflicts))

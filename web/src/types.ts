@@ -1,4 +1,6 @@
-export type ViewKey = "chat" | "profile" | "plans" | "traces" | "evaluations";
+import type { PersonalMealOption } from "./features/diet/types";
+
+export type ViewKey = "chat" | "diet" | "recipes" | "profile" | "plans" | "traces" | "evaluations";
 
 export type ConnectionState = "checking" | "online" | "offline";
 export type ActivityStatus = "waiting" | "running" | "success" | "error";
@@ -44,6 +46,7 @@ export interface ChatMessage {
   createdAt: string;
   isStreaming?: boolean;
   recommendations?: MealRecommendation[];
+  personalMealOptions?: PersonalMealOption[];
   citations?: Citation[];
   warnings?: string[];
   suggestedActions?: string[];
@@ -77,6 +80,16 @@ export interface ChatStreamEvent {
   rawEvent?: string;
 }
 
+export type ProfileSourceKind = "ui_manual" | "chat_confirmed" | "seed" | "legacy";
+
+export interface FieldProvenance {
+  sourceKind: ProfileSourceKind;
+  sourceThreadId?: string;
+  sourceMessageId?: string;
+  updatedAt?: string;
+  fieldVersion: number;
+}
+
 export interface UserProfile {
   id?: string | number;
   displayName: string;
@@ -89,7 +102,64 @@ export interface UserProfile {
   dailyCalorieTarget?: number;
   dailyProteinTarget?: number;
   location: string;
+  profileVersion?: number;
+  safetyVersion?: number;
+  fieldMetadata?: Record<string, FieldProvenance>;
   updatedAt?: string;
+}
+
+export type MemoryCategory =
+  | "cooking_habit"
+  | "kitchen_equipment"
+  | "household"
+  | "routine"
+  | "taste_note";
+
+export type MemoryStatus = "active" | "superseded" | "deleted";
+
+export interface UserMemory {
+  id: string;
+  userId: number;
+  category: MemoryCategory;
+  content: string;
+  status: MemoryStatus;
+  supersedesId?: string;
+  sourceKind: "ui_manual" | "chat_confirmed";
+  sourceThreadId?: string;
+  sourceMessageId?: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string;
+}
+
+export interface ThreadMemorySummaryEntry {
+  kind: "user" | "assistant" | "decision" | "correction" | "pending";
+  text: string;
+  sourceMessageIds: string[];
+}
+
+export interface ThreadTurnOverview {
+  turnId: string;
+  userExcerpt: string;
+  assistantExcerpt: string;
+  createdAt: string;
+  forgotten: boolean;
+  messageIds: string[];
+}
+
+export interface ThreadMemoryState {
+  threadId: string;
+  memoryEpoch: number;
+  rebuildRequired: boolean;
+  summary: {
+    version?: number;
+    entries: ThreadMemorySummaryEntry[];
+    stale?: boolean;
+  };
+  forgottenTurnIds: string[];
+  forgottenMessageIds: string[];
+  turns: ThreadTurnOverview[];
 }
 
 export interface MealPlanItem {
@@ -153,10 +223,13 @@ export type FeedbackType = "like" | "dislike" | "replace" | "rating";
 export interface MealFeedback {
   id: string;
   mealId: number;
+  mealName?: string;
   feedbackType: FeedbackType;
   rating?: number;
   reason?: string;
   createdAt?: string;
+  revokedAt?: string;
+  revokedReason?: string;
 }
 
 export interface TraceRun {

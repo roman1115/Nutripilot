@@ -13,6 +13,15 @@ from nutripilot.domain.enums import Phase
 
 
 class AgentState(TypedDict, total=False):
+    previous_personal_scope: dict[str, Any] | None
+    previous_personal_options: list[dict[str, Any]]
+    previous_personal_task: dict[str, Any]
+    diet_submission_anchor: dict[str, Any]
+    pending_diet_preview_ref: dict[str, Any] | None
+    active_draft_ref: dict[str, Any] | None
+    pending_recipe_clarification: dict[str, Any] | None
+    diet_query_refs: list[dict[str, Any]]
+    diet_operation: str | None
     run_id: str
     trace_id: str
     thread_id: str
@@ -32,10 +41,14 @@ class AgentState(TypedDict, total=False):
     conversation_evidence: list[dict[str, Any]]
     messages: Annotated[list[AnyMessage], add_messages]
     memory_summary: dict[str, Any]
+    memory_epoch: int
     history_loaded_through: int
     context_snapshot: dict[str, Any]
     active_constraints: dict[str, Any]
-    history_query: str | None
+    frozen_profile_version: int | None
+    frozen_safety_version: int | None
+    user_memories: list[dict[str, Any]]
+    history_query: str | dict[str, Any] | None
     history_recalled: bool
     input_token_ratio: float
     compression_requested: bool
@@ -81,6 +94,13 @@ def new_agent_state(
     """Create explicit defaults so every checkpoint is inspectable."""
 
     return AgentState(
+        previous_personal_scope=None,
+        previous_personal_options=[],
+        previous_personal_task={},
+        pending_diet_preview_ref=None,
+        active_draft_ref=None,
+        pending_recipe_clarification=None,
+        diet_query_refs=[],
         trace_id=trace_id or str(uuid4()),
         thread_id=thread_id or str(uuid4()),
         turn_id=turn_id or str(uuid4()),
@@ -99,8 +119,12 @@ def new_agent_state(
         conversation_evidence=[],
         messages=[],
         memory_summary={},
+        memory_epoch=1,
         history_loaded_through=0,
         context_snapshot={},
+        frozen_profile_version=None,
+        frozen_safety_version=None,
+        user_memories=[],
         compression_requested=False,
         compression_attempted=False,
         memory_finalized_run_id=None,

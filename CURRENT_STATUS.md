@@ -1,5 +1,348 @@
 # NutriPilot 当前状态
 
+## 长期画像与记忆管理第三站与整体验收完成（M01–M05，2026-12-07）
+
+- 按[长期画像与记忆管理设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M05 前端升级与整体验收**（至此 **M01–M05** 全部工作包交付完毕，L01–L12 验收通过；“独立过敏原资料与提醒”按约定继续后置，详见[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)）：
+  - **M05 前端 `#profile` / `#chat` / `#diet` 全链路升级**：
+    - [ProfileView.tsx](web/src/features/profile/ProfileView.tsx) 升级为「饮食偏好与记忆」，展示档案双版本与逐字段溯源标签（含 `?thread=...#chat` 来源跳转）、`ETag`/`If-Match` `409` 并发冲突提示与一键“加载最新档案”、受控长期记忆 CRUD/分类筛选/软删恢复与过敏原越界拦截、以及已反馈菜品列表与一键“恢复推荐”。
+    - [ChatView.tsx](web/src/features/chat/ChatView.tsx) 为 `update_user_profile`/`manage_user_memory` 确认卡片增加结构化增量操作与中文动作标签预览（并在确认完成后自动收起 `#chat-activity` 防止遮挡输入区），新增工具栏「会话记忆」与 `#chat-memory` 抽屉（记忆版次 `memory_epoch`、受控重建提示、滚动摘要重置、逐轮「忘掉这段」与二次确认「彻底擦除」同步消息列表）。
+    - [DataManagement.tsx](web/src/features/diet/DataManagement.tsx) 同步更新导出范围说明并接入「长期记忆回收站」勾选、影响预览与永久清除。
+  - **收口热修**：修复 [MemoryNodes.prepare](src/nutripilot/memory/nodes.py) 在画像存储异常时提前抛错的问题（改为容错退回由下游 `get_user_profile` 走安全降级），并将 [IntentAgent](src/nutripilot/agent/agents/intent.py) 升级至 `intent-v25` 明确区分 `PROFILE_UPDATE` 与 `DIET_MANAGEMENT`（修复真实模型将“记住我以后不吃…”误判为饮食记录的问题），同步补齐 [FakeModelGateway](src/nutripilot/model_gateway/fake.py) 对长期记忆提示的规划支持。
+- 隔离环境整体验收（2026-12-07～2026-12-08，全部使用独立临时库与临时容器/集合，验收结束后已全部清理；原 `nutripilot` 库保持 `0007_diet_resource_purge`，原 `meal_search*` 集合与 `8006`/`5178` 均未改动）：
+  - **2026-12-08 人工验收与并发热修**：xerina 在隔离全栈环境（Web `15208` / API `18038` / MCP `18040`，真实 `qwen-plus` + `BAAI/bge-m3` + `bge-reranker-v2-m3`，`nutripilot_pm_review` / `chat_memory_pm_review`）完成人工交互验收并通过；同步修复人工验收启动期发现的三处并发/阻塞问题——[chat_tasks.py](src/nutripilot/infrastructure/chat_tasks.py) `ChatTaskStore.initialize()` PostgreSQL `pg_advisory_xact_lock(1878765102)` 串行化初始化 DDL 防死锁、[embedding.py](src/nutripilot/retrieval/embedding.py) `BGEEmbedder` 线程安全且通过 `asyncio.to_thread` 非阻塞加载防 `/health/ready` 超时、[vector_index.py](src/nutripilot/memory/vector_index.py) `QdrantChatMemoryIndex.ensure_collection()` 并发建表 `409` 幂等复核，以及消除 [test_memory_forget_and_qdrant_recall.py](tests/integration/test_memory_forget_and_qdrant_recall.py) 模拟活跃任务的后台 Worker 竞态。
+  - **最终热修后工程验证与回归**：`ruff check .`（0 错误）、`mypy --explicit-package-bases src/nutripilot apps scripts/verify_profile_memory_real.py`（143 个源文件 0 错误）、`mypy --ignore-missing-imports scripts/verify_profile_memory_web.py`（0 错误）、`python docs/specs/check_diet_contract.py`（`38 accepted, 23 rejected; 14 tools, 17 actions`）、前端 `npm run typecheck` 与 `vite build`（1814 modules，JS `474.84 kB` / CSS `73.62 kB`）全部通过；热修后在 `nutripilot_test_0009`（PG 16 + Redis 7 + Qdrant v1.14.1）重跑 `NUTRIPILOT_TEST_EXTERNAL=1 pytest tests/unit tests/integration/test_memory_forget_and_qdrant_recall.py tests/integration/test_profile_memory_api.py tests/integration/test_memory_persistence.py tests/integration/test_durable_processes.py tests/integration/test_external_persistence.py -rs -o faulthandler_timeout=60` 全部通过（**746 passed, 3 warnings, 0 failed, 0 skipped in 128.27s**）。
+  - **2026-12-07 全量与专项基线**：热修前跑过全量外部 `pytest`（**1051 passed, 3 skipped, 1 failed**，`test_sigkill_api_worker_and_write_before_checkpoint` 全量负载超时后单独通过，热修后亦纳入 `746 passed` 重测通过）；Playwright 浏览器三套双视口回归（[verify_profile_memory_web.py](scripts/verify_profile_memory_web.py) 18 项、[verify_web.py](scripts/verify_web.py) `--user-id 1` 17 项、[verify_personal_recipes_web.py](scripts/verify_personal_recipes_web.py) 22 项，0 `page_errors`，人工审阅 6 张截图）及真实 `qwen-plus` + `BAAI/bge-m3` 六场景专项（[verify_profile_memory_real.py](scripts/verify_profile_memory_real.py)，有限样本不代表整体准确率）全部通过。
+
+## 长期画像与记忆管理第二站实现与隔离验证完成（M03–M04，2026-12-07）
+
+- 按[长期画像与记忆管理设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M03 + M04**（后端 + 存储 + 向量索引全部就位；下一步为 **M05 前端升级与整体验收**）：
+  - **M03 记忆版次与选择性遗忘**：在 [domain/chat_history.py](src/nutripilot/domain/chat_history.py)、[agent/state.py](src/nutripilot/agent/state.py)、[infrastructure/chat_tasks.py](src/nutripilot/infrastructure/chat_tasks.py) 与 [infrastructure/history.py](src/nutripilot/infrastructure/history.py) 为三套会话存储（`ChatTaskStore` / `SQLiteConversationStore` / `InMemoryConversationStore`）同步落地 `memory_epoch`、`rebuild_required` 与作废表 `chat_forgotten_messages`；区分 **逻辑遗忘**（`forget_turns`，保留聊天页面可见原文，递增 `memory_epoch` 并在上下文/摘要/检索中隐藏）与 **物理彻底清除**（`purge_turns`，空闲门禁拦截并发运行，事务内删除目标消息/事件/清理脱敏 run，递增 `memory_epoch`、标记 `rebuild_required=TRUE` 并调用 `checkpointer.adelete_thread` 删除 LangGraph 检查点副本）；升级 [memory/nodes.py](src/nutripilot/memory/nodes.py) 实现 `load` 版次比较与受控重建（不恢复未确认写工具）、`summarize` 与 `ChatTaskStore.finish` 防旧版次倒灌围栏，以及 `restore_thread` 强制重建标记。
+  - **M04 PG + Qdrant 混合历史召回（路线 2）**：新增 [memory/vector_index.py](src/nutripilot/memory/vector_index.py)（`QdrantChatMemoryIndex` / `InMemoryChatMemoryIndex`、`ChatMemoryIndexer` 与 `rebuild_chat_memory_index`），严格隔离私有集合 `chat_memory_{embedding_provider}` 与公共菜谱集合 `meal_search*`（[config.py](src/nutripilot/config.py) 强制校验隔离），Payload 仅存最小定位元数据且入库跳过 `system`、`unverified_partial=True`、已遗忘与回收站消息，消息落库后异步非阻塞向量化并限制 1,000 字符截断；在 [agent/contracts.py](src/nutripilot/agent/contracts.py) 与 [agent/agents/intent.py](src/nutripilot/agent/agents/intent.py)（`intent-v24`）支持结构化 `HistoryQuery`（日期、菜名、多词、跨会话 `scope`、语义描述并兼容旧纯字符串）；`MemoryNodes.recall` 并行融合 PG 结构化检索与 Qdrant 语义检索（RRF），**所有命中强制回 PostgreSQL 校验并过滤失效/越权/残段命中**，Qdrant 超时/不可用时自动记录 `memory.qdrant_degraded` 并无感降级纯 PG；新增 [api/app.py](src/nutripilot/api/app.py) `/api/v1/chat/threads/{thread_id}/memory`、`/memory/forget`、`/memory/purge-turns` 接口及 [diet_backup.py](src/nutripilot/infrastructure/diet_backup.py) `reconcile_chat_memory_after_restore` 恢复重建入口。
+- 隔离环境实测（`nutripilot-dev:test` 容器 + 独立临时库 `nutripilot_test_0009` + 真实 PostgreSQL 16 + Qdrant v1.14.1，原 `nutripilot` 库保持 `0007_diet_resource_purge` 与原 `meal_search*` 集合完好，未重启 `8006`/`5178`）：
+  - `ruff check .`（0 错误）、`mypy --explicit-package-bases src/nutripilot apps`（142 个源文件 0 错误）、`python docs/specs/check_diet_contract.py`（`38 accepted, 23 rejected; 14 tools, 17 actions`）；
+  - 非外部模式测试套件（覆盖新增 [test_memory_epoch_and_recall.py](tests/unit/test_memory_epoch_and_recall.py)、[test_memory_forget_and_qdrant_recall.py](tests/integration/test_memory_forget_and_qdrant_recall.py) 与 `test_conversation_memory.py`、`test_conversation_history.py`、`test_durable_chat.py`、`test_memory_persistence.py`、`test_profile_memory_m01_m02.py`、`test_profile_memory_api.py`）：**68 passed, 4 skipped**（仅跳过需 `NUTRIPILOT_TEST_EXTERNAL=1` 的 4 项）；
+  - 真实 PostgreSQL 16 + Qdrant v1.14.1 外部集成测试（`nutripilot_test_0009` 从 `0001` 升至 `0009_profile_memory_management`，`NUTRIPILOT_TEST_EXTERNAL=1 pytest tests/integration/test_memory_forget_and_qdrant_recall.py tests/integration/test_profile_memory_api.py tests/integration/test_memory_persistence.py tests/integration/test_durable_chat.py -vv -rs`）：**25 passed, 0 skipped**；随后已删除临时库 `nutripilot_test_0009` 与临时 Qdrant 集合 `chat_memory_test_*`。
+- 限制与下一步：尚未进入 **M05 前端升级与整体验收**（`#profile`、`#chat`、`#diet` 前端 UI、全量 `pytest`、Playwright 桌面/手机回归与真实 `qwen-plus` + `BAAI/bge-m3` 专项人工复核）。
+
+## 长期画像与记忆管理第一站实现与隔离验证完成（M01–M02，2026-12-07）
+
+- 按[长期画像与记忆管理设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M01 + M02**（`M03` 记忆版次与选择性遗忘、`M04` PG+Qdrant 混合历史召回与 `M05` 前端升级及整体验收待继续推进）：
+  - **M01 长期画像治理与数据库底座**：在 [memory_schema.py](src/nutripilot/infrastructure/memory_schema.py)、[diet_schema.py](src/nutripilot/infrastructure/diet_schema.py)（`DIET_SCHEMA_V6`）与 [0009_profile_memory_management.py](migrations/versions/0009_profile_memory_management.py) 建立统一 DDL 与 Alembic 迁移；在 [tools/local/models.py](src/nutripilot/tools/local/models.py)、[ports.py](src/nutripilot/tools/local/ports.py)、[memory.py](src/nutripilot/infrastructure/memory.py)、[postgres.py](src/nutripilot/infrastructure/postgres.py) 与 [service.py](src/nutripilot/tools/local/service.py) 新增 `FieldProvenance`、`ProfileOperation`（`set/add/remove/clear`）、双版本号（`profile_version` / `safety_version`）、行锁并发校验（`PROFILE_VERSION_CONFLICT`）、`OutputGuardNode` 发布前安全版本复核（[output.py](src/nutripilot/agent/nodes/output.py)）及 `user_feedback` 列表查询与逻辑撤销（`revoke_feedback`）。
+  - **M02 受控长期记忆表（方案 B）**：新增 [domain/user_memory.py](src/nutripilot/domain/user_memory.py)（`UserMemory`、50 条上限、20 条/2000 字符有界投影及过敏原/医疗/营养目标越界与注入拦截），接入 Memory / PostgreSQL 双仓储与本地确认工具 `manage_user_memory`（`requires_confirmation=True`，[tool.py](src/nutripilot/agent/nodes/tool.py) 预校验），在 [memory/nodes.py](src/nutripilot/memory/nodes.py) 与 [memory/context.py](src/nutripilot/memory/context.py) 注入有界上下文；在 [api/app.py](src/nutripilot/api/app.py) 与 [schemas.py](src/nutripilot/api/schemas.py) 升级 `/api/v1/profile`（`ETag`/`If-Match`/`409`）并新增 `/api/v1/feedback*`、`/api/v1/memories*`；在 [diet_privacy.py](src/nutripilot/application/diet_privacy.py)、[diet_export.py](src/nutripilot/infrastructure/diet_export.py)、[diet_store.py](src/nutripilot/infrastructure/diet_store.py) 与 [diet_backup.py](src/nutripilot/infrastructure/diet_backup.py) 接通 `profile_metadata.json`/`user_memories.json`/`feedback.json` ZIP 导出与 `memory_ids` 永久清除及删除日志重放。
+- 隔离环境实测（`nutripilot-dev:test` 容器 + 独立临时库 `nutripilot_test_0009`，原 `nutripilot` 库保持 `0007_diet_resource_purge` 未改动，未重启 `8006`/`5178`）：
+  - `ruff check .`（0 错误）、`mypy --explicit-package-bases src/nutripilot apps`（140 个源文件 0 错误）、`python docs/specs/check_diet_contract.py`（`38 accepted, 23 rejected; 14 tools, 17 actions`）；
+  - 定向 `pytest`（覆盖 [test_profile_memory_m01_m02.py](tests/unit/test_profile_memory_m01_m02.py)、[test_profile_memory_api.py](tests/integration/test_profile_memory_api.py)、`test_tools_local.py`、`test_graph_confirmation.py`、`test_graph_clarification.py`、`test_graph_resource_api.py`、`test_diet_resource_purge.py`、`test_diet_purge_export.py`、`test_diet_api.py`，`FakeModelGateway` + `hashing/lexical`）：**43 passed, 1 skipped**；
+  - 隔离 PostgreSQL 16 验证：`alembic upgrade head` 从 `0001` 升至 `0009_profile_memory_management (head)`，并运行 `NUTRIPILOT_TEST_EXTERNAL=1 pytest tests/integration/test_profile_memory_api.py -vv -rs`：**5 passed in 6.51s**（含 `0009` Schema、行锁并发、永久清除与 `DeletionJournal` 重放），随后已删除 `nutripilot_test_0009`。
+- 限制：尚未运行全量 `pytest`、前端构建/Playwright 及真实模型验证；`M03`（`memory_epoch` 选择性遗忘与受控重建）、`M04`（PG+Qdrant 混合历史召回）与 `M05`（前端 `#profile`/`#chat`/`#diet` 联动与整体验收）尚未实施。
+
+## 私人食谱完整功能交付与整体验收完成（PR01–PR05，2026-11-30）
+
+- 按[私人食谱设计基线](docs/personal-recipes-design-2026-11-30.md)完成 **PR01–PR05** 全工作包并完成本地整体验收（R01–R12 全部通过，详见[私人食谱验收报告](docs/personal-recipes-acceptance-2026-11-30.md)）：
+  - **PR04 前端 `#recipes` 与全链路联动**：在 [App.tsx](web/src/App.tsx) 「我的日常」新增一级导航 `私人食谱`（`#recipes`），实现 [PersonalRecipesView.tsx](web/src/features/diet/PersonalRecipesView.tsx)（搜索/餐次/角色/已删除过滤与快捷记餐/加餐单）、[PersonalRecipeDetail.tsx](web/src/features/diet/PersonalRecipeDetail.tsx)（`0.5x/1x/2x` 视觉烹饪换算、原料漂移一键同步、来源授权展示）、[PersonalRecipeEditor.tsx](web/src/features/diet/PersonalRecipeEditor.tsx)（结构化原料/步骤、实时试算 `calculate-preview`、过敏原同步与 `recipe_image` 上传）、[CatalogAdaptDialog.tsx](web/src/features/diet/CatalogAdaptDialog.tsx)（公共菜谱复制改编与来源保留），并打通 [IntakeEditor.tsx](web/src/features/diet/IntakeEditor.tsx)、[DietPreview.tsx](web/src/features/diet/DietPreview.tsx)、[ChatDietPreview.tsx](web/src/features/diet/ChatDietPreview.tsx)、[DataManagement.tsx](web/src/features/diet/DataManagement.tsx)、[PersonalMealOptions.tsx](web/src/features/diet/PersonalMealOptions.tsx) 与 [ChatView.tsx](web/src/features/chat/ChatView.tsx)。
+  - **PR05 对话编排收口与前端响应式修复**：在 [diet_tools.py](src/nutripilot/agent/nodes/diet_tools.py) 拆分精简 `RECIPE_PLANNER_PROMPT`、`_compact_recipe_tool_result` 与内部规划契约 `_PlannerPreparePersonalRecipeChange`（不动外部 `PreparePersonalRecipeChange` 工具契约，服务端确定性合成 `evidence`），在 [personal_meals.py](src/nutripilot/agent/personal_meals.py) 增加仅在存在合格私人食谱候选时生效的混排提示；修复 [diet.css](web/src/features/diet/diet.css) `390px` 详情操作栏横向溢出与 [DietPreview.tsx](web/src/features/diet/DietPreview.tsx) 个人食物既有预览标题/按钮兼容回归。
+- 最终隔离环境整体验收（2026-11-30，`nutripilot_test_0008` 临时库已清理，原 `nutripilot` 库保持 `0007_diet_resource_purge` 未改动，既有 `8006`/`5178` 服务未重启）：
+  - `ruff check .`、`MYPYPATH=src mypy --explicit-package-bases src/nutripilot apps scripts/verify_personal_recipes_web.py scripts/verify_personal_recipes_real.py`（140 个源文件）、`python docs/specs/check_diet_contract.py`（`38 accepted, 23 rejected; 14 tools, 17 actions`）与前端 `npm run typecheck && npm run build`（1814 modules，JS `451.66 kB` / CSS `70.66 kB`）全部通过（0 错误）；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**1029 passed, 3 skipped, 4 warnings, 0 failed（332.12s）**（`test_personal_recipes_agent.py` 单独 **4 passed in 8.92s**）；上述 3 项环境门控测试已分别单独复测通过：联合备份恢复专项（挂载 Docker socket + `NUTRIPILOT_TEST_BACKUP=1`）**2 passed in 8.92s**，A13 并发负载测试（`NUTRIPILOT_TEST_DIET_LOAD=1` 独立无争抢）**1 passed in 30.43s**（总耗时 `10.74s`，`error_rate: 0.0`，P95 `141.19–482.18 ms <= 1000 ms`；在全量回归尾部受同容器 CPU 争抢时曾测得 `day_list` p95 `1053.94 ms`、`day_summary` p95 `1082.94 ms`）；
+  - Playwright 浏览器回归（隔离容器 API `18025` + Web `15195`，`MODEL_PROVIDER=fake`）：[verify_personal_recipes_web.py](scripts/verify_personal_recipes_web.py)（`1440×900` 与 `390×844` 共 22 项检查）、[verify_diet_web.py](scripts/verify_diet_web.py)（双尺寸）与 [verify_web.py](scripts/verify_web.py)（17 项检查）全部通过、`0 page_errors`、`0` 横向溢出，并人工审阅 6 张关键截图；
+  - 真实 `qwen-plus` 7 场景专项（[verify_personal_recipes_real.py](scripts/verify_personal_recipes_real.py)，隔离 `demo` 模式）：新建确认 v1、修改确认 v2、私人做法+鸡肉 74℃ 安全与双引用、花生过敏下混排已核验食谱并跳过未核验食谱、点名未核验食谱附警告、永久清除后新会话不复用全部通过并完成人工复核（有限样本不折算整体准确率）。
+- 边界：原业务/验收库 `0007` 未升级至 `0008`，生产账户体系/部署加密及 `8006`/`5178` 切换不在本轮本地交付范围。
+- 人工验收热修与回归（2026-12-01）：
+  1. 针对 6+ 项原料改编私人食谱（含逐项 `evidence_snapshot`/`nutrition_snapshot` 超过 15 KB）触发 `SCOPE_TOO_LARGE` 字典警告并在 `guard_answer_facts` 报 `TypeError: unhashable type: 'dict'` 的问题，在 [diet.py](src/nutripilot/tools/local/diet.py) 对 `get_personal_recipe` 剔除逐项原料快照并限制列表截断覆盖仅作用于含 `items` 的分页查询，并在 [answers.py](src/nutripilot/agent/answers.py)、[grounding.py](src/nutripilot/agent/grounding.py) 与 [diet_tools.py](src/nutripilot/agent/nodes/diet_tools.py) 统一兼容 `str` / `{"message": ...}` 警告。
+  2. 针对聊天多轮会话新建私人食谱时在规划循环连续调用 `search_foods`（叠加大 Schema 与成品菜谱噪音）耗尽 24,000 Token 预算的问题，在 [diet_tools.py](src/nutripilot/agent/nodes/diet_tools.py)、[state.py](src/nutripilot/agent/state.py)、[intent.py](src/nutripilot/agent/agents/intent.py) 与 [chat_service.py](src/nutripilot/application/chat_service.py) 将明确新建私人食谱收敛为单步 `RECIPE_CREATE_PROMPT` / `diet_recipe_create_contract`（Schema 14.5 KB→~8.9 KB）+ 服务端自动查 `personal_food`/`ingredient` 绑定唯一匹配原料、未收录保持 `unknown`；遇到多候选歧义原料时返回 `CLARIFY` 列出序号/名称并支持回复选定、「暂不指定」继续或「取消」/切题退出，同时在修改场景过滤 `search_foods` 中的成品菜谱噪音。容器内 `ruff`、`mypy`（4 个改动源文件 0 错误）、契约校验（`38 accepted, 23 rejected`）及定向 `pytest`（含新增 `test_large_multi_ingredient_personal_recipe_query_and_dict_warning_safety` 与 `test_single_step_recipe_create_auto_resolve_and_ambiguity_clarification` 共 **68 passed**，32.95s）全部通过；2026-12-01 xerina 已在真实 `qwen-plus` 隔离验收环境完成人工验收（覆盖多原料改编食谱问答、聊天单步新建直通、方式 A 多候选歧义反问→选择→确认保存），随后已清理临时验收容器与 `nutripilot_pr_review` 测试库，原 `nutripilot` 库仍保持 `0007_diet_resource_purge`。
+
+## 私人食谱第二站实现与全量验证完成（PR03，2026-11-30）
+
+- 按[私人食谱设计基线](docs/personal-recipes-design-2026-11-30.md)完成 **PR03**（本地用户态工具、Agent 编排、推荐混排与安全守卫；前端 `#recipes` PR04 与 Playwright / 真实模型整体验收 PR05 待继续推进）：
+  - **本地用户态工具与查询投影**：在 [diet.py](src/nutripilot/tools/local/diet.py)、[diet_models.py](src/nutripilot/tools/local/diet_models.py)、[ports.py](src/nutripilot/tools/local/ports.py) 与 [diet_queries.py](src/nutripilot/application/diet_queries.py) 接入 `search_personal_recipes`、`get_personal_recipe` 与 `prepare_personal_recipe_change`，所有入参由 `ToolContext.user_id` 强制注入、禁止工具传入 `user_id`；`search_personal_recipes` 返回脱敏摘要（不含步骤正文）。
+  - **图编排、做法问答与聊天确认**：扩展 [intent.py](src/nutripilot/agent/agents/intent.py)（`diet_operation="recipe_change"` 与私人食谱查询识别）、[planner.py](src/nutripilot/agent/agents/planner.py)、[tool.py](src/nutripilot/agent/nodes/tool.py)（普通推荐自动混排本人合规私人食谱、做法查询目录未命中时自动回退本人私人食谱）、[diet_tools.py](src/nutripilot/agent/nodes/diet_tools.py)（聊天起草/修改/删除/恢复走 `DietChangePreview` 与 `DietCommitNode` 确认）及 [nodes.py](src/nutripilot/memory/nodes.py)（检查点/记忆仅保留脱敏引用）。
+  - **下一餐配餐、推荐卡片与安全守卫**：扩展 [personal_meal.py](src/nutripilot/domain/personal_meal.py)、[personal_meals.py](src/nutripilot/agent/personal_meals.py)、[grounding.py](src/nutripilot/agent/grounding.py)、[answers.py](src/nutripilot/agent/answers.py)、[recommendation.py](src/nutripilot/agent/agents/recommendation.py)、[output.py](src/nutripilot/agent/nodes/output.py) 与 [guards.py](src/nutripilot/safety/guards.py)，实现第二/三档过敏原门禁（未核验过敏原或缺失核心营养自动保守跳过，主动点名附复核提醒）、选菜 LLM 间接注入隔离（不传步骤/备注正文）、鸡肉 CDC 74°C 提醒与 `OutputGuard` 校验。
+- 全量隔离环境验证（容器 `nutripilot-dev:test`、`--network host`，启用本地 Docker PG 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留 `demo`/`fake` 默认项；使用独立测试库 `nutripilot_test_0008` 跑通 Alembic `0001`–`0008_personal_recipes` 迁移，原 `nutripilot` 库保持 `0007_diet_resource_purge` 未改动）：
+  - `ruff check .`、`MYPYPATH=src mypy --explicit-package-bases src/nutripilot apps`（138 个源文件）与 `python docs/specs/check_diet_contract.py`（`38 accepted, 23 rejected; 14 tools, 17 actions`）均通过（0 错误）；
+  - `pytest tests/integration/test_personal_recipes_agent.py -vv -rs -o faulthandler_timeout=60`：**4 passed（5.20s）**；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**1029 passed, 3 skipped, 0 failed（254.19s）**（3 项按环境门控跳过：未设 `NUTRIPILOT_TEST_BACKUP=1` 的备份恢复 2 项与未设 `NUTRIPILOT_TEST_DIET_LOAD=1` 的 A13 压测 1 项）。
+- 限制：尚未实施前端 `#recipes` 与联动（PR04），尚未运行前端 `typecheck/build`、Playwright 桌面/手机回归与真实 `qwen-plus` 专项验收（PR05），未迁移既有业务库（0003 / 0007）或重启既有服务。
+
+## 私人食谱第一站实现与隔离验证完成（PR01–PR02，2026-11-30）
+
+- 按[私人食谱设计基线](docs/personal-recipes-design-2026-11-30.md)完成 **PR01 + PR02**（领域、持久化、服务、隐私与 HTTP API，Agent 编排 PR03、前端 PR04 与整体验收 PR05 仍待实施）：
+  - **领域模型与三档合规防线**：在 [diet.py](src/nutripilot/domain/diet.py)、[personal_recipes.py](src/nutripilot/domain/personal_recipes.py)、[diet_records.py](src/nutripilot/domain/diet_records.py) 新增 `PersonalRecipeRef`、`PersonalRecipe`、`PersonalRecipeChangeContent`、按 `yield_servings` 换算及禁止直接 `mass` 校验；实现原料 6 位 Decimal 向外取整汇总与逐营养素未知传播、第一档硬拦截（Atwater 能量矛盾、过敏原与原料矛盾、`RiskGuard` 注入/医疗/极端节食红线）、第二/三档合规评估与保守过敏原门禁。
+  - **迁移、双仓储与解析器**：在 [diet_schema.py](src/nutripilot/infrastructure/diet_schema.py) 新增 `DIET_SCHEMA_V5` 与 Alembic 迁移 [0008_personal_recipes.py](migrations/versions/0008_personal_recipes.py)（建 `personal_recipes` 表，扩展 `media_assets.kind` 支持 `recipe_image` 与 `diet_purge_tombstones`）；扩展 Memory / PostgreSQL 双仓储、[diet_foods.py](src/nutripilot/infrastructure/diet_foods.py)（支持 `food_kind="personal_recipe"` 与 `"any"`）、[diet_export.py](src/nutripilot/infrastructure/diet_export.py) 与 [diet_backup.py](src/nutripilot/infrastructure/diet_backup.py)。
+  - **应用服务、隐私与 HTTP API**：新增 [personal_recipe_service.py](src/nutripilot/application/personal_recipe_service.py)（无副作用试算、公共菜谱改编预填、原料漂移检测、预览准备与确认），并接通 [diet_queries.py](src/nutripilot/application/diet_queries.py)、[diet_privacy.py](src/nutripilot/application/diet_privacy.py)（`PurgeRequest.recipe_ids` 永久清除、7 天软删、含 `recipe_image` 导出）及 [api/diet.py](src/nutripilot/api/diet.py) 端点；同步扩展 [diet_models.py](src/nutripilot/tools/local/diet_models.py) 与 [diet-management.schema.json](docs/specs/diet-management.schema.json)（14 工具 / 17 动作）。
+- 隔离环境验证（测试容器 `nutripilot-dev:test`、`--network host`，启用本地 Docker PG 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留 `demo` 测试默认项，全部运行于独立测试 Schema）：
+  - `ruff check .`、`MYPYPATH=src mypy --explicit-package-bases src/nutripilot apps`（138 个源文件）均通过（0 错误）；
+  - `python docs/specs/check_diet_contract.py` 通过（`38 accepted, 23 rejected; 14 tools, 17 actions`，8 项语义样例另由测试校验）；
+  - `pytest tests/unit tests/integration/test_personal_recipes_api.py tests/integration/test_diet_api.py tests/integration/test_diet_resource_purge.py tests/integration/test_diet_persistence.py -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**737 passed, 1 skipped, 0 failed（64.63s）**（仅按环境门控跳过未设 `NUTRIPILOT_TEST_BACKUP=1` 的 `test_real_isolated_schema_dump_and_restore`）。
+- 限制：未运行全量 `tests/integration` 其余模块、未跑前端构建或 Playwright、未调用真实模型、未迁移既有业务库（0003 / 0007）或重启既有服务。
+
+## 回答质量专项治理与本地重新验收（2026-11-29）
+
+- 完成回答质量专项治理（保持「直接回答 + 真实流式输出」与不恢复在线全文审核的边界，未改前端 `web/`）：
+  - **修复确定性误伤**：扩展 [guards.py](src/nutripilot/safety/guards.py) 中 `dietary_prose_conflicts` 的安全否定前缀（`未/并未/没有/无需/禁止/禁用/忌用/切勿/排除/忌口` 等）与间隔否定识别，消除基线摸底抓获的“西葫芦炒鸡蛋”正文“未使用香菜”被误判降级问题；扩展 `extract_declared_allergens` 支持“有……过敏”；修复 [answers.py](src/nutripilot/agent/answers.py) 中 `PERSONAL_OR_MEDICAL_CLAIM` 对条件假设提醒和“未记录任何过敏原”否定陈述的误伤，新增 `INTERNAL_ID_LEAK` 与 `CALORIE_UNIT_CONFUSION`（防止 `1千卡` 被改写为 `不超过1000千卡`）拦截。
+  - **对齐配方版本与口径上下文**：`GetRecipeMCPResult` 新增并透传 `preparation_note`，`_answer_data` 从 `nutrition.calculation_note` 精确提取 `recipe_version_note`，让模型获得默认版本口径而不混入全量原料换算明细。
+  - **收敛 `recommendation-v61` 提示词与定位反馈**：保留可选配料标注、区分忌口与过敏、区分单道菜与完整一餐、禁输出英文内部字段与无依据“少油盐/低钠”、鸡肉做法直接用 74°C 温度计替代插筷判断；`_format_revision_feedback` 保留原精确错误码并追加定位明细，`response.fallback` Trace 记录 `last_issues`。
+- 最终代码工程回归（容器 `nutripilot-dev:test`、`--network host`，启用本地 Docker PG 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留 `demo` 测试默认项）：
+  - `ruff check .`、`mypy --explicit-package-bases src/nutripilot apps`（136 文件）均通过（0 错误）；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**1002 passed, 3 skipped, 0 failed（263.33s）**（3 项跳过分别为未启用 `NUTRIPILOT_TEST_BACKUP=1` 的备份恢复测试 2 项与未启用 `NUTRIPILOT_TEST_DIET_LOAD=1` 的 A13 负载压测 1 项）。
+- 隔离 `demo` 模式下真实 `qwen-plus` 复验：
+  - 新增 [`scripts/verify_answer_quality.py`](scripts/verify_answer_quality.py) 12 轮矩阵从基线 `11 completed, 1 degraded` 提升至 **12/12 `completed`（0 降级、0 备选切换，3 轮修订通过）**，解决西葫芦炒鸡蛋误拒降级、皮蛋豆腐可选配料与默认版本口径缺失、1 千卡改写及英文内部字段泄露；
+  - 既有 18 轮 `verify_conversational_answers.py` **17/18 通过，8/8 卡片来源一致**（第 17 轮“前两个有什么区别？”因模型两轮写出未标注过敏原菜品“不含/无过敏原”触发既有安全边界 `ALLERGEN_ABSENCE_NOT_VERIFIED` 而安全降级为确定性配方对比，保留该安全拦截与失败样本）。
+- 有限场景样本不折算整体准确率，`D2` 等自由文本仍偶见附带常见包装范围等轻微瑕疵；未改前端或运行真实模型浏览器测试，未重打生产镜像或部署。详见[回答质量专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。
+- 远端 GitHub Actions Run `46260935810`（提交 `3075a3b`）的 `backend`、`frontend`、`browser` 三项全部通过。2026-11-29 xerina 确认本阶段验收通过，残余轻微表达毛刺转入后续结合离线评测持续优化（保持不恢复在线全文审核）。
+
+## 工程收尾与外部基础设施验证（2026-11-29）
+
+- 新增根目录 `.gitattributes` 锁定 `data/**`、`docs/specs/**`、`*.json`、`*.sh` 为 LF 换行并重检出对应目录，彻底消除 Windows CRLF 造成的 `data/supplemental_ingredients.json` SHA-256 差异；`tests/unit/test_food_catalog.py` **32 passed**。
+- 修复 `src/nutripilot/application/runtime.py` 中 `start_container` 的既有 PostgreSQL 并发启动死锁：将阻塞式 `SELECT pg_advisory_lock(1878765101)` 改为非阻塞 `SELECT pg_try_advisory_lock(1878765101)` 轮询（超时 60s、异常释放连接），避免等待方持有活跃 `virtualxid` 阻塞持锁方在 `checkpointer.setup()` 内执行的 `CREATE INDEX CONCURRENTLY`；并发初始化测试连续两次（7.15s / 7.30s）稳定通过。
+- 在 `tests/integration/test_chat_streaming.py` 补充真实 PostgreSQL 流式集成测试 `test_postgres_durable_sse_streams_and_persists_partial_cancel`，验证真实 PG 下 `tool_start`/`tool_end`/`delta`/`completed` 落库、`after` 重放去重以及途中 `/cancel` 的方案 B `unverified_partial=True` 与 `/snapshot` 刷新一致。
+- 容器内（`nutripilot-dev:test`、`--network host`，启用本地 Docker PostgreSQL 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留无外部凭据测试的 `demo` 默认值）全量验证：
+  - `ruff check .` 与 `mypy --explicit-package-bases src/nutripilot apps`（136 文件）通过（0 错误）；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**984 passed, 3 skipped, 0 failed（334.49s）**；3 项跳过分别为未启用 `NUTRIPILOT_TEST_BACKUP=1`（容器内无 `docker` CLI，涉及 `test_real_isolated_schema_dump_and_restore` 与 `test_offline_backup_command_restores_media_and_replays_current_deletions`）与未启用 `NUTRIPILOT_TEST_DIET_LOAD=1`（A13 负载压测）。
+- 未在真实模型下重跑 Playwright 浏览器回归，未重打生产镜像或部署；记录更新见[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。
+
+## 真实流式输出本地验收完成（2026-11-29）
+
+- 打通 `RecommendationAgent`（`recommendation-v60`）正文真实流式输出：
+  `OpenAICompatibleModelGateway.generate_structured_stream` 启用 `stream=True` 与
+  `stream_options={"include_usage": True}`，经确定性 `JsonStringFieldExtractor`
+  实时提取 `$.response.message` 并由 `DeltaBatcher` 合批写入 `chat_events`；
+  前置意图/规划/摘要与 `PersonalMealRecommendation` / `DietToolsNode` 确认契约保留不变。
+- 支持 `stream_reset`（修订、网关重试及 Worker 崩溃恢复重跑清空旧草稿）、脱敏 `tool_start`/`tool_end`、
+  SSE 自适应轮询及断线 `after` / `Last-Event-ID` / `generation_id` / `offset` 严格去重，
+  终态 `completed` 始终以经 `OutputGuard` 校验的权威快照替换展示并落库。
+- 停止生成采用持久化方案 B：已流出正文经确定性医疗/过敏硬规则检查通过后保留并标记
+  `unverified_partial=True` 及未核对告警落库（刷新一致），同时在下一轮上下文投影、
+  滚动摘要与历史召回中自动隔离为占位说明；命中硬拦截或尚未吐字时回退标准停止提示。
+- 前端新增零依赖纯 React 安全 Markdown 组件 `MarkdownContent.tsx`（禁用 `dangerouslySetInnerHTML`，
+  仅放行 `http/https` 链接，兼容流式未闭合语法），并改为接近底部时非抖动跟随滚动。
+- 容器化工程验证：`ruff`、`mypy`（136 文件）、前端 `typecheck`/`build` 通过；
+  新增流式单测与集成测试 **11 passed**；全量 pytest（Fake/demo 模式，未启用外部服务）
+  **959 passed, 26 skipped, 1 failed**（唯一失败为 Windows CRLF 检出导致的
+  `data/supplemental_ingredients.json` 字节 SHA-256 差异，与流式改动无关）；
+  Playwright 浏览器回归 **17 项全量 + 7 项 `--navigation-only` 通过、0 页面错误**。
+- 本机隔离 `uvicorn` HTTP + 真实 `qwen-plus` 实测（5 次请求，零切备选）：
+  通用问答 TTFT 7.75s / 总 14.68s（56 delta）、菜品推荐 TTFT 11.87s / 总 14.03s（16 delta，
+  卡片与来源一致）、西葫芦炒鸡蛋触发 `stream_reset` 修订后安全降级（TTFT 4.89s）、
+  流式途中 `/cancel`（TTFT 7.22s / 总 7.85s）验证方案 B 部分保留与下轮上下文隔离。
+- 小样本流式实测不代表整体准确率；未在真实模型下跑浏览器实测，未启用外部 PG/Redis/Qdrant 专项，
+  未重打生产镜像或部署。详见[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。
+
+## 下一餐推荐联动（2026-11-18，本地交付复验）
+
+- 询问个人下一餐时，服务端通过 `get_recommendation_context` 读取本人已保存摄入、
+  生效目标和相关餐单。汇总作为本轮千问选菜输入，由程序按可追溯配方计算个人营养。
+  普通菜品推荐、做法问题和第三方推荐继续走原路径。
+- 聊天支持调份量、换一组、加入新建或既有餐单。计划确认前只生成预览，
+  再由周餐单确认记为实际。聊天中可对上一组说“把第一份的份量减半”或“把第一份加入计划”。
+  后一句预览新餐单，选择已有餐单或追加、替换通过卡片完成。
+- 推荐可组合有熟重依据的米饭、目录菜品和用户点名的个人食物。餐单预览重读相关饮食依据，
+  确认时校验相应日期、餐次及食物版本，无关日期的修改不会拦住确认。
+- 真实千问和隔离 PostgreSQL 下，桌面及手机跑通调份量、预览恢复、确认计划、
+  吃后调整、入账、更正和再次推荐。真实照片估算入账后用于下一餐推荐，保留估算提示。
+- 专项覆盖目标变化、无效候选、查询失败、来源失效、跨午夜和清除后恢复。
+  本地免令牌入口为 `http://127.0.0.1:5198/`，绑定独立测试账号。
+- 后端全量通过 949 项，跳过 26 项。隔离 PostgreSQL 专项通过 11 项，跳过 1 项。
+  Ruff、mypy、工具 Schema 契约与前端构建通过。
+  [方案与 A01–A10 验收证据](docs/diet-aware-recommendation-design-2026-11-16.md#13-本地交付复验2026-11-18)
+
+## CI失败修复（2026-11-17，远端验收通过）
+
+- 修复独立饮食任务的3项测试只冻结外层时钟、摄入服务仍读取真实时间的问题；
+  统一测试时钟，保留24小时草稿期限和过期拒绝逻辑。
+- 浏览器CI显式使用服务端固定账号910024，统一聊天与饮食预览归属；
+  仅CI将请求限额设为1000次/分钟，并启用隐藏目录验收产物上传。
+- 浏览器回归适配当前饮食预览/周餐单，恢复新版预览的“换一批菜品”入口；
+  确认前零正式写入、换菜、预览刷新、保存刷新不重复及桌面/手机通过，0页面错误。
+- 本地全量pytest **943 passed、26 skipped、1 warning，103.90秒**；
+  外部服务/故障恢复/负载专项本轮未启用。Ruff全仓、mypy133源文件、
+  前端typecheck/build和Schema29接受/21拒绝通过；浏览器使用本机Chrome和Fake模型。
+- 2026-11-17已推送修复至develop，最终代码提交`2d32fc7`；
+  GitHub托管运行`43996750999`的backend、frontend、browser全部通过，
+  总耗时4分2秒，浏览器产物上传成功（约1.93MB）。
+- 托管首轮暴露确认后过早切页的竞态，已补充等待确认任务完成；
+  延迟保存2秒的独立复验15项通过、0页面错误。
+  复现原因、命令和证据见[本轮验收](docs/ci-fix-2026-11-16.md)。
+
+## 流式输出参考核对（2026-11-16，未实施）
+
+- 已核对CookHero固定快照的真实模型增量、SSE、前端追加、工具事件和断线处理。
+  本项目目前有节点进度及前端delta处理，模型正文仍等待完整结构化结果，尚未打通真实流式。
+- 新增待设计事项：正文流式输出与Markdown展示，复用现有持久Worker/事件恢复，
+  补重连去重、取消和最终快照；发布校验、卡片一致性及部分输出语义需一并确定。
+  不改成仅内存后台任务，不移除正式写入确认；尚未开工或验收。
+- [源码核对与适配建议](docs/cookhero-streaming-review-2026-11-16.md)；
+  本轮未运行CookHero、模型或工程测试。
+
+## 当前产品待办（2026-11-16整理）
+
+饮食管理D01–D09已完成本地验收，以下是其之外的产品工作，不重开已完成事项。
+本清单整理此前讨论，优先级为建议，尚未形成各模块的完整实施与验收方案，
+不代表xerina已批准开工或确定排期；历史章节中的“下一步”不作为当前任务顺序。
+
+2026-11-16结合饮食数据尚未完整参与普通推荐的缺口，调整建议顺序：
+两项均为P1，先打通“实际摄入→下一餐推荐”，随后做真实流式输出。
+此建议替代此前聊天中“流式先做”的顺序；前者补齐产品决策能力，后者改善等待体验，
+两者没有必须的技术先后依赖。2026-11-18 已实施并验证推荐联动主流程，
+继续按完整方案验收剩余范围。
+
+| 状态 | 事项 | 已有基础与待补范围 |
+| --- | --- | --- |
+| 本地交付复验 | 根据实际摄入推荐下一餐 | 个人摄入参与模型选菜，熟重与个人份数、餐单确认、吃后入账和更正后再次推荐已联通。[完整方案及验证记录](docs/diet-aware-recommendation-design-2026-11-16.md)。 |
+| 本地验收完成 | 真实流式输出 | 已打通 `RecommendationAgent` 真实模型增量、合批 `chat_events`、修订/崩溃 `stream_reset`、断线去重、方案 B 持久化取消与记忆隔离、脱敏工具事件及安全 Markdown 增量渲染。[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。 |
+| 本地验收完成（PR01–PR05，2026-11-30） | 私人食谱 | 已完成领域契约、Alembic `0008` 与双仓储、HTTP API 与隐私导出清除、本地工具与 Agent 编排/推荐混排/安全守卫、前端 `#recipes` 与全链路联动、Playwright 双尺寸回归、真实 `qwen-plus` 7 场景专项（有限样本）及全量后端回归（`1029 passed, 3 skipped` + 独立备份恢复 2 项与 A13 负载 1 项通过）；未迁移既有 `0007` 业务库或重启 `8006`/`5178`。[验收报告](docs/personal-recipes-acceptance-2026-11-30.md)。 |
+| 本地验收完成（M01–M05，2026-12-07） | 长期画像与记忆管理 | 按[设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M01–M05** 全部工作包：Alembic `0009`、画像双版本/逐字段溯源/增量更新与发布前安全复核、菜品反馈撤销、`user_memories` 方案 B（CRUD/边界拦截/导出清除重放）、`memory_epoch` 逻辑遗忘与物理擦除重建、PG + Qdrant `chat_memory_{provider}` 混合历史召回与降级、前端 `#profile`/`#chat`/`#diet` 升级；L01–L12 验收（全量+定向后端、Playwright 双视口及真实 `qwen-plus` + `BAAI/bge-m3` 六场景小样本）全部通过，独立过敏原资料与提醒继续后置。[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)。 |
+| 阶段验收通过（持续优化） | 回答质量 | 已完成 `recommendation-v61` 与确定性规则误伤修复、配方版本透传，真实 `qwen-plus` 12 轮矩阵 12/12 完成、18 轮自然对话 17/18 通过（1 项触发安全红线降级保留），2026-11-29 xerina 确认阶段验收通过；后续结合离线评测持续优化。[专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。 |
+| 已明确后置 | 独立过敏原资料与提醒 | 已有过敏原过滤及个人食物的过敏原事实；独立资料维护和新增提醒机制仍待做，不能重复算作现有过滤未实现。 |
+| 待明确场景 | 联网研究、自定义Agent/MCP | 已有开发侧MCP接入；面向用户的联网研究及自定义工具配置需另行设计。已有Trace和评测，统计监控按实际缺口补充。 |
+| 上线前待完成，当前不部署 | 账户体系与正式部署 | 注册登录、账户恢复/注销、原业务数据迁移切换、部署加密/异机备份及30天实际销毁等另行交付；本地固定账号不替代公开账户体系。 |
+
+饮食管理既有完成范围及证据以下方验收记录为准。
+
+## 本地免令牌访问（2026-11-13）
+
+- 按xerina要求，Web5191/API8023取消浏览器令牌，使用服务端固定账号1：
+  本地配置`API_ACCESS_TOKENS={}`、`API_LOCAL_USER_ID=1`。API仍仅绑定127.0.0.1。
+  原业务8006/5178未调整，真实数据库及模型配置保持原状。
+- 已重启对应API/Worker，健康检查200且Worker就绪；
+  无令牌、旧令牌及伪造账号头访问均使用账号1，饮食接口返回200。
+- 身份/限流与饮食API专项测试通过，Ruff及mypy通过；
+  全新无令牌浏览器六尺寸只读验证通过，0写请求，
+  证据`.runtime/diet-ui-20261113/no-auth/report.json`。
+  固定身份和令牌不能同时配置，生产模式禁止固定身份。
+  本地任何可访问服务的程序均可操作账号1，此模式仅用于当前本地使用。
+  配置与恢复令牌方法见[操作说明](docs/diet-operations-2026-11-12.md)。
+
+## 饮食记录界面重设计完成（2026-11-13）
+
+- 拆为记录与分析、目标管理、个人食物、数据管理四个入口；桌面记录配右侧营养摘要，
+  手机优先呈现记录。草稿、时区、完整度操作和详细比较默认收起，合并重复目标新增入口。
+- 保留记录/照片/目标/个人食物/隐私管理全功能、未知与估算标识、已知小计和预览确认。
+  本轮无数据库、API、模型或营养计算变更，无新增依赖。
+- 真实Web5191六种尺寸只读验证通过（320–1440宽），监测到0写请求；
+  专用Fake环境桌面/手机手动、照片/草稿/冲突/断网、导出清除与周餐单回归通过。
+- Ruff全仓、mypy143源文件、TypeScript/build及diff检查通过。
+  本轮未重跑后端963项或真实模型；下节数字属于此前功能验收。
+- 可在`http://127.0.0.1:5191/#diet`查看。
+  结构与证据见[界面验收](docs/diet-ui-redesign-2026-11-13.md)。
+
+## 饮食管理本地功能验收完成（2026-11-12，11-13收尾）
+
+- D01–D09本地功能已完成验收：记录/个人食物、文字/图片/聊天录入、周餐单、
+  计划转实际、更正撤销、目标时间线、日周分析及数据隐私管理。
+  当前无需xerina补充材料；不代表产品整体已达到CookHero或具备公开上线条件。
+- 最终工程全量**963 passed，1 warning，零跳过，106.20秒**，真实PG/Redis/Qdrant、
+  SIGKILL、联合备份恢复及20万条/20并发均启用。Ruff、mypy134源文件、
+  TypeScript/build、Schema29接受/21拒绝通过。负载10类操作各100样本P95为62–665ms，
+  零错误；不含网络或模型耗时。
+- 真实qwen-plus：冻结60条60/60、独立24条修复后24/24，食物匹配precision/recall均1.0；
+  独立集首次22/24，此后属于回归，不能称盲测通过。真实聊天15组语义场景及记录生命周期、
+  餐单/目标/偏差共17组通过；工程C01–C24与真实子集分别追踪，不以模型覆盖冒充故障注入。
+- 真实qwen3-vl-plus：固定30项分两组均一次执行，30/30管线通过，无补跑替换；
+  29餐照固定主食物槽位语义匹配27/29，字面26/29，1包装保留未知标签营养。
+  鸡误成鸭、炸鲜奶误成鱼仍计错误；不是全部配菜precision/recall或营养准确率。
+  详见[人工复核](docs/specs/diet-image-review-2026-11-12.json)。
+- 真实照片及聊天在1440×900、390×844均通过编辑/预览/确认/刷新；确认前不入账，
+  按钮和自然语言确认、成功刷新不重复均通过。API/Worker重启后原记录、模型来源和私图可回读。
+- 当前本地入口：Web `http://127.0.0.1:5191/#diet`、API8023，新独立库0007；
+  访问令牌位置及重启方法见[操作说明](docs/diet-operations-2026-11-12.md)。
+  原8006/5178和原业务库0003保持原状。新环境MCP为in-process，检索为hashing/lexical。
+- 按已确认范围，本轮不部署。公开账户、原业务维护切换、部署加密/异机备份/30天实际销毁
+  仍是未来上线条件；照片只作本地验收，不承诺第三方素材可再发布。
+- 完整证据及限制见[验收矩阵](docs/diet-management-acceptance-2026-11-12.md)、
+  [真实本地报告](docs/diet-real-local-acceptance-2026-11-12.md)。
+
+### 同日续验过程（历史，以下中段数字不代表最终结果）
+
+- 本轮真实验收进行中：千问文字`diet-parse-v6`原60/60、独立24条首轮22/24、
+  修复后24/24；均合成集，后续复用不再称盲测。真实照片30项已有逐项成功及失败保留，
+  第二轮28/30、两项补验成功，固定中文主食物词26/29；不代表营养准确率。
+  真实照片桌面/手机上传、编辑、确认、刷新通过。最新全量942通过、1警告、零跳过，
+  之后聊天输入投影仍待最终回归；完整真实多轮矩阵尚未通过。
+  新独立PG库0007、API8023/Web5191、真实视觉已启用；原8006/5178/业务库保持原状。
+  详见[真实本地验收](docs/diet-real-local-acceptance-2026-11-12.md)。
+- 按xerina最新定位，当前目标为本地完整可用，不将生产部署、异机备份或30天实际销毁
+  当作当前本地功能验收门槛；这些保留为未来部署条件，本地持久化/恢复仍需通过。
+- 餐照允许大致份量和营养估算：无需称重、完整配方、目录匹配或置信度达标；可计算资料
+  优先，否则保存`model_estimate`并保留实际模型/提示版本/图片和说明。未知字段不阻塞，
+  修改份量重算，改名/换食物不套用旧估算，拆分按事件隔离；文字和标签规则保持独立。
+  保留文件安全、图片外发授权、本人隔离及最终一次保存确认，不新增精度核对门槛。
+- 本次照片估算改动后全量**932 passed，1 warning，零跳过，99.94秒**，包含真实外部服务、
+  恢复及负载。之后仅追加一项测试，最新照片专项**6 passed，3.15秒**；Ruff、mypy131文件、
+  前端构建（JS372.39kB/gzip110.04kB）通过。桌面/手机Fake照片估算保存刷新通过，截图已查看，
+  证据`.runtime/diet-acceptance-20261112/image-estimates/`；不代表真实千问识图效果已验收。
+
+### 前轮主体实现与验收（同日，部分门槛已按上方本地范围调整）
+
+- **六项整体尚未通过验收，不能称完整交付。** 本轮补齐标签持久提议/原图核对、
+  模型与提示版本证据、一次性标签转食物、精细字段锁合并、单记录时区更正，
+  以及食物/餐单/餐次/目标专用永久清除和7天留存。
+- 导出改为100资源分批、临时文件ZIP和鉴权分块下载；24小时孤儿扫描查询权威引用，
+  DB故障或提交结果未知时保守保留。增加独立删除日志、离线PG/媒体联合恢复及启动门禁，
+  真实pg_dump/pg_restore、清除日志重复重放、日志故障回滚和备份命令编排已实跑通过。
+- 最新工程回归：**927 passed，1 warning，零跳过，102.80秒**，包含真实PG/Redis/Qdrant、
+  SIGKILL、备份恢复和20万条/20并发负载。Ruff、mypy130源文件、前端TypeScript/build与
+  Schema29接受/21拒绝通过；925/907项为之前中段历史。
+- 浏览器1440×900、390×844通过标签核对/原图显示、拆分刷新、时区前后差异、
+  双标签冲突、断网保留输入和恢复提交、ZIP下载/永久清除；手动/计划流程已有同日证据。
+  聊天按钮/自然语言双确认、预览刷新和保存刷新均在两尺寸通过；C01–C24逐项证据
+  见验收矩阵，不以Fake代表模型语义效果。
+- 最终界面复验修复草稿更新提示被全局通知样式覆盖的竖排问题，两尺寸宽高断言及截图
+  均通过；数据管理补加载状态、刷新代次保护和未读分页提示，隐私下载/清除两尺寸复验通过。
+  最后前端构建通过（JS372.01kB/gzip109.89kB，CSS57.39kB），Ruff再次通过。
+- 真实qwen-plus冻结文字60条已跑：本轮59/60正确，食物匹配precision100%/recall98%，
+  0错误本人实际提议、0正式写入；1条结构化输出无效安全失败，严格整集判定未通过。
+  数据为预先标注的合成句，不代表真实用户整体准确率；前次失败报告全部保留。
+- A13：20用户各10000条、20并发、1000计时API样本零错误，10类操作P95约72–473毫秒。
+  是本机ASGI/真实PG结果，不含网络和模型。解析SIGKILL保持绝对期限/预算，恢复测试用Fake。
+- 隔离验收库已实际迁到`0007_diet_resource_purge`；**业务库仍0003，8006/5178未切换**。
+  当前专用Fake浏览器服务Web5190/API8019，内存数据不是持久恢复证据。
+- 本地剩余：千问视觉启用和真实照片联调、真实会话语义矩阵、文字失败样本复核、
+  本地持久数据库与API/Worker新链路联调。生产切换、部署加密/异机备份/30天实际销毁及
+  公开账户体系保留为未来上线条件，不是当前本地范围的阻塞。本轮未安装新依赖或停业务服务。
+- [本轮验收矩阵](docs/diet-management-acceptance-2026-11-12.md)、
+  [实施记录](docs/diet-management-progress-2026-11-12.md)、
+  [备份恢复操作](docs/diet-operations-2026-11-12.md)记录详细证据及限制。
+
+### 续作前历史记录（不代表当前代码状态）
+
+- 2026-11-12继续按六项剩余范围实施：正在统一旧餐单/画像目标入口与聊天受信确认，
+  并接入10个数据库幂等准备/查询工具。此轮代码尚在验证，下面847项为上一轮结果，
+  不代表当前工作区全量通过。已获本次实现授权并安装Pillow13.0.0、更新依赖锁；
+  文字/视觉、后台任务、隐私与最终六项整体验收仍未完成。
+- 本次继续实现：10工具与确定性diet_commit已接线，旧餐单与目标入口改由新仓储/预览；
+  字段锁、持久放弃、聊天摘要引用投影已补回归。新增独立文字/图像草稿、同Worker任务表调度、
+  有限租约/持久预算、授权视觉输入、Pillow清洗与私有媒体API，页面接线和回归仍进行中。
+  这些新增代码尚未完成全量与浏览器验收，不作为六项通过；public业务库尚未切换。
+
+- 正按[实施基线](docs/diet-management-implementation-spec-2026-11-11.md)推进完整D01–D09；
+  W01–W04进行中，W05–W08尚未完成；已可在独立demo体验部分页面，不能称完整交付。
+- 已新增严格十进制/数量/证据与未知营养模型、10工具输入模型、日期/DST规则，
+  以及内存/PG事务仓储、0004增量表结构、摄入草稿和确认、记录更正/删除/恢复、
+  目标生效时间线与预览确认。已接本人认证API与Web；Worker、聊天尚未接通。
+- 已补批量28餐、单餐修改/删除/复制、整周复制冲突选择、计划归档恢复、
+  计划转实际的稳定事件键/明确再记一次/撤销代次、个人食物及日周确定性分析。
+  可重跑旧数据迁移保留非UUID ID、条目映射、备注、未知份量和原JSONB备份。
+- 实际验证：180项专项测试通过（包含8项真实PostgreSQL测试），验证并发、
+  更正/删除/恢复、回执故障回滚、隔离外键、目标epoch、迁移预检/重跑，
+  以及隔离Schema的pg_dump/pg_restore恢复后确认不重复写。13源文件mypy通过。
+  上述180项是早期本轮历史验收，后续改动必须重新验证，不代表D01–D09验收。
+- 已增加饮食记录/来源、个人食物与标签/独立过敏原资料、目标时间线、日完整度声明、
+  时区、分页和刷新恢复；周餐单支持批量准备、编辑/复制/归档恢复、标记已吃与再记一次。
+  所有正式写入复用服务端预览确认。API补身份隔离、If-Match、256KiB体积限制、
+  no-store与数据库错误脱敏；日声明确认同时写审计与自然日期资源回执。
+- 2026-11-12已实际通过桌面1440×900、手机390×844两组浏览器流程，覆盖记录、
+  个人食物、过敏原依据、份数、日声明、目标、周餐单、刷新和Escape；无页面错误/横向溢出。
+  最新全量后端847项通过（70.40秒，1条依赖警告），包含本机PG/Redis/Qdrant及
+  隔离Schema备份恢复；Ruff、mypy111文件、前端构建与50个Schema样例通过。
+  测试通过不代表真实模型效果、性能或完整产品验收；最终证据见实施记录。
+- 独立demo：Web `http://127.0.0.1:5187/#diet`、API `http://127.0.0.1:8017/docs`。
+  demo饮食数据在内存，重启丢失；不作为持久恢复验收。
+- 当前仅在随机命名测试Schema执行DDL，未升级现有业务库、重启已有真实服务、
+  安装依赖或调用真实模型。旧餐单/画像目标兼容切换尚未完成，仍有旧写入口，
+  不可将新页面当作已统一上线的产品；模型工具/图、字段锁、文字/视觉任务、
+  私有媒体、导出清除、联合备份恢复与完整验收仍须完成。
+- 详细实施证据见[实施记录](docs/diet-management-progress-2026-11-12.md)。
+  下方“待实施”描述均为当时的历史设计状态。
+
 ## PR #1 CI 修复（2026-11-12）
 
 - 修复双核环境检查点归属锁释放与等待者共用默认线程池导致的死锁；
@@ -9,11 +352,92 @@
 - 本机实际全量657项测试通过（含PostgreSQL/Redis/Qdrant，无跳过，1条警告），
   Ruff、mypy102文件、前端typecheck/build及浏览器13项检查通过。
   原远程浏览器失败输入复验通过；Linux双核仿真647项通过、10项按配置跳过。
-  远程CI需推送后复跑确认。
+  修复提交`bea04fa`的远程PR运行43135937990三项检查全部通过。
 - 未调用真实模型、部署或重启既有真实服务，饮食管理仍以已保存实施基线为准。
   详见[CI修复验收记录](docs/pr-ci-fix-2026-11-12.md)。
 
-最后核对：2026-11-09
+最后更新：2026-11-13（饮食管理本地功能验收完成；下方保留历史设计与验收记录）
+
+## 饮食管理实施基线已保存（2026-11-11，待实施）
+
+按xerina要求，形成后续直接执行的[实施基线](docs/diet-management-implementation-spec-2026-11-11.md)。
+该文件与[工具输入Schema](docs/specs/diet-management.schema.json)为当前实施依据；
+下方两份早期方案保留为设计过程记录，差异以新基线为准。
+
+- 固定D01–D09完整范围、数据表/来源/数量/区间、日周汇总、目标生效时间线、
+  预览/确认/数据库事务、10工具、HTTP与页面、持久任务、媒体隐私、迁移和验收。
+- 明确1–28餐批量计划、数据库草稿幂等、可信diet_commit图分支、
+  双确认入口、Worker共享模型并发、迟到解析不覆盖人工字段、旧接口/目标迁移；
+  不用后续“首版/二版”解释缺失范围。
+- 后续从W01/W02领域契约与仓储迁移进入实现，W01–W08目前全部待实施。
+  AGENTS、README与历史设计入口已指向新基线，避免后续使用冲突方案。
+- 提供[结构样例](docs/specs/diet-management.schema-cases.json)及
+  [契约检查脚本](docs/specs/check_diet_contract.py)；结构校验不代替语义规则和功能测试。
+- 实际检查通过：Schema元校验及50个结构样例（29接受、21拒绝），覆盖10工具/13动作；
+  其中6个样例仅注明未来语义拒绝条件，未验证业务校验。检查脚本Ruff及格式检查通过；
+  7份相关文档130处本地链接、围栏、D01–D09/W01–W08/A01–A14/C01–C24编号和差异空白检查通过。
+- 本次未修改业务代码、安装依赖、迁移数据库、重启服务或调用真实模型；
+  图片解码依赖尚未安装，视觉模型、真实数据覆盖、账户上线、负载与备份恢复仍待解决和验收。
+  工程测试及前端构建未运行；既有运行状态与历史653项测试不属于新模块验收。
+
+## 会话自动填写与工具契约补充（2026-11-11，早期设计记录）
+
+按xerina要求完善[会话录入与工具契约](docs/diet-conversation-tool-contract-2026-11-11.md)，
+同步主方案第7.4节和验收范围；本轮完善方案，不表示已接通记餐功能。
+
+- 明确6个查询、4个准备工具的职责、参数、返回范围和权限，旧画像/菜谱工具继续复用；
+  工具按当前意图开放，模型不能生成SQL、指定本人身份或直接批准写入。
+- 自动填写逐字段保留原话和来源；区分已吃、计划、假设、第三方、否定与目标变更，
+  不将实际数据混入已有推荐槽位。必要字段追问，未知份量允许明确保留未知。
+- 定义多轮补充/更正、活动草稿选择、相对日期提交时锚点、人工字段锁定、
+  预览版本失效及一次确认；草稿可持久保存，未确认不进入实际统计，
+  记录/计划/目标变更预览的独立持久化契约同步纳入主方案。
+- 按问题注入必要查询结果、完整度和版本，覆盖现有确认Trace记录完整参数的脱敏接点；
+  补C01–C24会话验收场景，均为待实现/待运行用例，不是已通过测试。
+- 本次未修改业务代码、迁移数据库、安装依赖、重启服务或调用真实模型。
+- 文档检查通过：5份相关文档101处本地链接有效，工具清单确认为6查询/4准备，
+  C01–C24编号连续，代码围栏与差异空白无问题；仅为文档检查，不是功能测试。
+
+## 饮食管理完整方案（2026-11-11，早期设计记录）
+
+xerina明确要求按完整方案建设，不再以精简首版、二版不断补充功能。
+已完成只读代码核对，并保存[饮食管理完整交付方案](docs/diet-management-complete-design-2026-11-11.md)。
+该方案替代此前聊天中的最小闭环建议；实现可按依赖推进，全部范围验收后才称完整交付。
+
+- 范围包含周餐单编辑、个人份量、实际记录、计划转实际、手动/文字/图片/聊天录入、
+  可编辑确认草稿、每日/每周营养、四项目标与偏差分析、个人食物资料、导出和删除恢复。
+- 统一计划与实际独立、持久条目ID、逐字段未知与区间、版本化证据快照、
+  目标生效日、跨时区日期、数据库幂等/并发与媒体生命周期。
+  不将投料重当成菜重，不将用户确认视为模型营养估算已验证。
+- 复用现有应用、数据库与Worker机制，明确文字/视觉网关、持久解析任务、
+  私有图片存储和聊天确认的改动点；保留旧接口与数据迁移要求。
+- 账户注册登录仍需配套完整设计和验收，公开产品不能以访问令牌配置代替完整账户体系。
+  私人食谱、联网工具、自定义Agent/MCP等仍属其他模块，不等同于已完成。
+- 当前下一步是按方案工作包A冻结领域/API/迁移契约与测试夹具，
+  然后完成数据规则、所有录入入口、产品界面及统一验收；
+  不是先上线缺失目标/图片/计划编辑的精简版。
+- 本次仅文档变更。尚未实施、安装依赖、迁移数据、重启服务或运行工程/真实模型验收。
+  图像处理依赖、视觉模型配置、营养覆盖、负载和备份恢复仍需实际验证。
+- 文档差异空白、代码围栏及4份相关文档96处本地链接检查通过；不作为功能验收。
+
+## 产品定位调整（2026-11-11）
+
+xerina 明确将目标从个人展示项目提升为与 CookHero 同等级的完整饮食管理产品。
+后续需求、设计与验收不再以“个人展示够用”为范围上限；参考 CookHero 的产品完整度，
+不默认逐项照搬其功能或实现，也不因定位调整宣称已达到同等级。
+日常饮食管理仍不提供疾病诊断、治疗或医疗处方。
+
+- 当前已有推荐、做法与营养问答、菜品餐单、画像与反馈、多轮记忆、
+  MCP、持久任务恢复、Trace 和独立评测；既有能力及限制仍以下方验收记录为准。
+- 产品规划需纳入实际饮食记录、计划转实际、个人份量、营养目标与趋势分析、
+  餐单编辑、图片录入、私人食谱及账户体系；这些是目标范围，不是已实现清单。
+- 建议先明确计划、整菜、个人食用份量及实际摄入的数据边界，再建设
+  记录与目标追踪闭环；联网、自定义 Agent/MCP 和统计监控按具体使用场景排期。
+  该顺序为初步建议；完整需求、契约和验收标准现以上方完整方案为准，日历排期待估算。
+- 多用户隔离、数据来源、估算标识、真实模型质量、备份恢复及部署运维
+  纳入产品级验收，既有本机启动和历史小样本结果不能替代这些验收。
+- 本次只同步协作约定、README 与状态记录，未修改业务代码、迁移数据或重启服务；
+  未运行工程测试或新增模型验收。下方原“下一步”保留为定位调整前的历史计划。
 
 ## 本机真实模式启动确认（2026-11-09）
 
@@ -941,7 +1365,10 @@ NutriPilot 是基于 LangGraph、FastAPI 和 React 的个人饮食决策展示�
 这是功能小样本，不代表整体准确率；未跑真实模型全量40场景。
 详细证据见 [食材条件与多轮验收](docs/ingredient-dialogue-2026-10-30.md)。
 
-## 下一步
+## 历史下一步（2026-11-11 产品定位调整前）
+
+以下为原个人展示定位下的计划，其中范围排除不再作为新产品目标的上限；
+当前方向以上方“产品定位调整”为准，具体实施计划仍待细化。
 
 1. 自然回答职责分工已落地：Agent 根据当前问题、上下文和工具结果自主组织正文，
    事实、安全与数据一致性保护保留，不继续以堆禁词代替回答链路改进。

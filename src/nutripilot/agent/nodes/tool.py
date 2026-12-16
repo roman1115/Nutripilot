@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nutripilot.agent.contracts import PlanSpec
+from nutripilot.agent.nodes.diet import preview_reference
+from nutripilot.agent.personal_meals import (
+    OPTION_WORDS,
+    dish_search_slots,
+    recommendation_share_match,
+    rice_pairing,
+)
 from nutripilot.agent.planning import (
     PlanBuilder,
     PlanBuildError,
     candidate_meals_from_results,
 )
 from nutripilot.agent.state import AgentState
+from nutripilot.agent.streaming import execute_tool_with_events
 from nutripilot.domain.enums import Intent, Phase
+from nutripilot.domain.user_memory import ManageUserMemoryArgs, validate_user_memory_content
 from nutripilot.model_gateway.budget import current_budget
 from nutripilot.safety import has_dietary_conflict, merge_dietary_terms
 from nutripilot.safety.dietary import meets_ingredient_requirements
@@ -24,16 +33,46 @@ from nutripilot.tools import (
     ToolResult,
     ToolStatus,
 )
+from nutripilot.tools.errors import ToolRuntimeError
+from nutripilot.tools.local.models import CreateMealPlanArgs
 from nutripilot.tracing import TraceRecorder
+
+if TYPE_CHECKING:
+    from nutripilot.application.diet_management import DietManagement
 
 
 class ToolExecutionNode:
-    def __init__(self, executor: ToolExecutor, recorder: TraceRecorder) -> None:
+    def __init__(
+        self, executor: ToolExecutor, recorder: TraceRecorder, diet: DietManagement | None = None,
+    ) -> None:
         self.executor = executor
         self.recorder = recorder
+        self.diet = diet
 
     async def run(self, state: AgentState) -> dict[str, Any]:
         calls = [ToolCall.model_validate(item) for item in state.get("pending_tool_calls", [])]
+        portion_names: dict[str, str] = {}
+        previous_options = state.get("previous_personal_options", [])
+        adjustment = recommendation_share_match(state["user_message"])
+        if previous_options and adjustment and (search := next(
+            (call for call in calls if call.name == "search_meals"), None,
+        )):
+            index = OPTION_WORDS.get(adjustment[1] or "", 0)
+            options = previous_options[index:index + 1]
+            portion_item_names = dict.fromkeys(
+                item["name"] for option in options for item in option["items"]
+                if item.get("meal_id") is not None
+            )
+            portion_names = {
+                f"{search.call_id}:portion:{index}": name
+                for index, name in enumerate(portion_item_names)
+            }
+            calls = [
+                *[call for call in calls if call.name != "search_meals"],
+                *(search.model_copy(update={"call_id": call_id, "arguments": {
+                    "query": name, "limit": 5,
+                }}) for call_id, name in portion_names.items()),
+            ] or [search]
         if state.get("intent") == Intent.MEAL_PLAN.value:
             spec = plan_spec_from_results(
                 state.get("slots", {}),
@@ -91,29 +130,45 @@ class ToolExecutionNode:
                 (call.name, state.get("intent")) in {
                     ("get_nutrition", Intent.NUTRITION_QUERY.value),
                     ("get_recipe", Intent.RECIPE_QUERY.value),
+                    ("get_personal_recipe", Intent.RECIPE_QUERY.value),
                 }
                 and state.get("slots", {}).get("food_name")
+                and not (call.name == "get_personal_recipe" and call.arguments.get("recipe_id"))
             ):
                 call = call.model_copy(
                     update={"arguments": {"name": state["slots"]["food_name"]}}
                 )
-            call = _apply_profile_constraints(call, results, state.get("slots", {}))
-            if call.name == "search_meals":
+            call = _apply_profile_constraints(call, results, dish_search_slots(state))
+            if call.name in {"search_meals", "search_personal_recipes"}:
+                if rice_pairing(state) and call.name == "search_meals":
+                    call = call.model_copy(
+                        update={"arguments": {**call.arguments, "meal_role": "dish"}}
+                    )
+                if call.name == "search_meals" and (
+                    portion_name := portion_names.get(call.call_id)
+                ):
+                    arguments = dict(call.arguments)
+                    arguments.pop("meal_type", None)
+                    arguments["food_name"] = portion_name
+                    call = call.model_copy(update={"arguments": arguments})
                 targets = state.get("answer_task", {}).get("meal_ids", [])
-                if state.get("intent") == Intent.MEAL_ADJUSTMENT.value and targets:
+                if call.name == "search_meals" and (
+                    state.get("intent") == Intent.MEAL_ADJUSTMENT.value and targets
+                ):
                     call = call.model_copy(update={"arguments": {
                         **call.arguments,
                         "excluded_meal_ids": sorted({
                             *call.arguments.get("excluded_meal_ids", []), *targets,
                         }),
                     }})
-                elif (
-                    state.get("intent") == Intent.MEAL_ADJUSTMENT.value
-                    and any(term in state["user_message"] for term in (
-                        "换一批", "换一个", "不想吃这个", "再来", "换几道",
-                    ))
-                ) or state.get(
-                    "replacing_plan"
+                elif call.name == "search_meals" and (
+                    (
+                        state.get("intent") == Intent.MEAL_ADJUSTMENT.value
+                        and any(term in state["user_message"] for term in (
+                            "换一批", "换一个", "换一组", "不想吃这个", "再来", "换几道",
+                        ))
+                    )
+                    or state.get("replacing_plan")
                 ):
                     call = call.model_copy(
                         update={
@@ -128,7 +183,7 @@ class ToolExecutionNode:
                             }
                         }
                     )
-                if state.get("intent") == Intent.MEAL_PLAN.value:
+                if call.name == "search_meals" and state.get("intent") == Intent.MEAL_PLAN.value:
                     arguments = dict(call.arguments)
                     slots = state.get("slots", {})
                     for field in (
@@ -154,7 +209,7 @@ class ToolExecutionNode:
                         ).model_dump(mode="json")
                     )
                     break
-                if not any(
+                if call.name == "search_meals" and not any(
                     result.get("tool_name") == "get_user_feedback"
                     and result.get("status") == "success" for result in results
                 ):
@@ -189,6 +244,25 @@ class ToolExecutionNode:
                         PlanBuilder.parse_request(call.arguments),
                         candidate_meals_from_results(results),
                     )
+                    if self.diet is not None:
+                        from nutripilot.application.diet_compatibility import DietCompatibility
+
+                        names = {
+                            int(meal.get("meal_id") or meal["id"]): str(meal["name"])
+                            for meal in candidate_meals_from_results(results)
+                        }
+                        preview = await DietCompatibility(self.diet).prepare_plan(
+                            state["user_id"], CreateMealPlanArgs.model_validate(call.arguments),
+                            key=f"{state['turn_id']}:{call.call_id}", names=names,
+                            thread_id=state["thread_id"],
+                        )
+                        return {
+                            "phase": "AWAITING_CONFIRMATION", "requires_confirmation": True,
+                            "pending_tool_calls": [], "tool_results": results,
+                            "pending_diet_preview_ref": preview_reference(preview),
+                            "plan_quality": plan_quality,
+                            "step_count": execution_state.step_count + 1,
+                        }
                 except PlanBuildError as exc:
                     plan_validation_error = exc
                     execution_state.step_count += 1
@@ -205,19 +279,48 @@ class ToolExecutionNode:
             budget = current_budget()
             if budget:
                 budget.check()
+            perms = {
+                "profile:read",
+                "meal_plan:write",
+                "profile:write",
+                "feedback:write",
+                "memory:write",
+            }
+            if self.diet is not None:
+                perms.add("diet:read")
+            if call.name == "manage_user_memory":
+                try:
+                    mem_req = ManageUserMemoryArgs.model_validate(call.arguments)
+                    if mem_req.content is not None:
+                        validate_user_memory_content(
+                            mem_req.content, mem_req.category or "cooking_habit"
+                        )
+                except ToolRuntimeError as exc:
+                    execution_state.step_count += 1
+                    results.append(
+                        ToolResult.failure(
+                            call_id=call.call_id,
+                            tool_name=call.name,
+                            code=exc.code,
+                            message=exc.safe_message,
+                            details=exc.details,
+                        ).model_dump(mode="json")
+                    )
+                    break
             context = ToolContext(
                 user_id=state["user_id"],
                 trace_id=state["trace_id"],
                 thread_id=state["thread_id"],
                 turn_id=state["turn_id"],
-                permissions=frozenset(
-                    {"profile:read", "meal_plan:write", "profile:write", "feedback:write"}
-                ),
+                permissions=frozenset(perms),
                 confirmed=call.call_id in confirmed_ids,
                 idempotency_key=f"{state['turn_id']}:{call.call_id}",
+                source_message=state["user_message"],
                 deadline_monotonic=budget.deadline if budget else None,
             )
-            result = await self.executor.execute(call, context, execution_state)
+            result = await execute_tool_with_events(
+                self.executor, call, context, execution_state, state=state
+            )
             if result.status is ToolStatus.CONFIRMATION_REQUIRED:
                 requires_confirmation = True
                 pending_calls = [call.model_dump(mode="json")]
@@ -225,6 +328,119 @@ class ToolExecutionNode:
             results.append(result.model_dump(mode="json"))
             if result.error and not result.error.retryable:
                 break
+
+        # Mix eligible personal recipes into ordinary recommendations only when user owns any.
+        if (
+            self.diet is not None
+            and "search_personal_recipes" in self.executor.registry
+            and state.get("intent")
+            in {Intent.MEAL_RECOMMENDATION.value, Intent.MEAL_ADJUSTMENT.value}
+            and not adjustment
+            and _has_successful_profile(results)
+            and any(
+                item.get("tool_name") == "search_meals"
+                and item.get("status") == ToolStatus.SUCCESS.value
+                for item in results
+            )
+            and not any(
+                item.get("tool_name") == "search_personal_recipes" for item in results
+            )
+        ):
+            async with self.diet.store.transaction(
+                state["user_id"], default_timezone=self.diet.default_timezone
+            ) as tx:
+                owned_recipes = await tx.list_personal_recipes(include_deleted=False)
+            if owned_recipes:
+                msg_folded = state["user_message"].casefold()
+                food_name = state.get("slots", {}).get("food_name")
+                matched_name = next(
+                    (
+                        recipe.name
+                        for recipe in owned_recipes
+                        if recipe.name.casefold() in msg_folded
+                        or any(alias.casefold() in msg_folded for alias in recipe.aliases)
+                    ),
+                    None,
+                )
+                query_text = (
+                    str(food_name).strip()[:200]
+                    if food_name
+                    else (matched_name.strip()[:200] if matched_name else None)
+                )
+                pr_args: dict[str, Any] = {"limit": 3}
+                if query_text:
+                    pr_args["query"] = query_text
+                pr_call = _apply_profile_constraints(
+                    ToolCall(
+                        call_id=f"{state['turn_id']}:auto:search_personal_recipes",
+                        name="search_personal_recipes",
+                        arguments=pr_args,
+                    ),
+                    results,
+                    dish_search_slots(state),
+                )
+                budget = current_budget()
+                if budget:
+                    budget.check()
+                pr_context = ToolContext(
+                    user_id=state["user_id"],
+                    trace_id=state["trace_id"],
+                    thread_id=state["thread_id"],
+                    turn_id=state["turn_id"],
+                    permissions=frozenset({"diet:read"}),
+                    idempotency_key=f"{state['turn_id']}:auto:search_personal_recipes",
+                    source_message=state["user_message"],
+                    deadline_monotonic=budget.deadline if budget else None,
+                )
+                pr_result = await execute_tool_with_events(
+                    self.executor, pr_call, pr_context, execution_state, state=state
+                )
+                results.append(pr_result.model_dump(mode="json"))
+
+        # Seamless fallback for RECIPE_QUERY when catalog misses a recipe the user saved privately.
+        if (
+            self.diet is not None
+            and "get_personal_recipe" in self.executor.registry
+            and state.get("intent") == Intent.RECIPE_QUERY.value
+            and results
+            and results[-1].get("tool_name") == "get_recipe"
+            and results[-1].get("status") != ToolStatus.SUCCESS.value
+            and (results[-1].get("error") or {}).get("code")
+            in {"MEAL_NOT_FOUND", "RECIPE_NOT_FOUND"}
+            and not any(item.get("tool_name") == "get_personal_recipe" for item in results)
+            and (food_name := state.get("slots", {}).get("food_name"))
+        ):
+            async with self.diet.store.transaction(
+                state["user_id"], default_timezone=self.diet.default_timezone
+            ) as tx:
+                owned_recipes = await tx.list_personal_recipes(include_deleted=False)
+            if owned_recipes:
+                budget = current_budget()
+                if budget:
+                    budget.check()
+                fallback_call = ToolCall(
+                    call_id=f"{state['turn_id']}:fallback:get_personal_recipe",
+                    name="get_personal_recipe",
+                    arguments={"name": str(food_name)},
+                )
+                fallback_ctx = ToolContext(
+                    user_id=state["user_id"],
+                    trace_id=state["trace_id"],
+                    thread_id=state["thread_id"],
+                    turn_id=state["turn_id"],
+                    permissions=frozenset({"diet:read"}),
+                    idempotency_key=f"{state['turn_id']}:fallback:get_personal_recipe",
+                    source_message=state["user_message"],
+                    deadline_monotonic=budget.deadline if budget else None,
+                )
+                fallback_result = await execute_tool_with_events(
+                    self.executor, fallback_call, fallback_ctx, execution_state, state=state
+                )
+                if fallback_result.ok or (
+                    fallback_result.error
+                    and fallback_result.error.code == "RECIPE_NAME_AMBIGUOUS"
+                ):
+                    results.append(fallback_result.model_dump(mode="json"))
 
         dietary_constraints = {
             **dietary_constraints,
@@ -351,7 +567,7 @@ def _apply_profile_constraints(
 ) -> ToolCall:
     """Inject persisted hard constraints even when a model omits them."""
 
-    if call.name != "search_meals":
+    if call.name not in {"search_meals", "search_personal_recipes"}:
         return call
 
     arguments = dict(call.arguments)
@@ -368,6 +584,25 @@ def _apply_profile_constraints(
         slots.get("excluded_ingredients"),
         slots.get("allergens"),
     )
+    if call.name == "search_personal_recipes":
+        arguments.update(
+            excluded_allergens=declared_allergens,
+            excluded_ingredients=excluded_ingredients,
+            required_ingredients=slots.get("required_ingredients", []),
+        )
+        if not arguments.get("query") and slots.get("food_name"):
+            arguments["query"] = slots["food_name"]
+        elif arguments.get("query") is None:
+            arguments.pop("query", None)
+        if slots.get("meal_type"):
+            arguments["meal_type"] = (
+                "snack" if slots["meal_type"] == "late_snack" else slots["meal_type"]
+            )
+        else:
+            arguments.pop("meal_type", None)
+        if arguments.get("meal_role") is None:
+            arguments.pop("meal_role", None)
+        return call.model_copy(update={"arguments": arguments})
     excluded_meal_ids = sorted(
         {
             *(

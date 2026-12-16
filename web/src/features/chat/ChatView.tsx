@@ -1,10 +1,12 @@
-import { FormEvent, Fragment, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Salad,
   ArrowUpRight,
+  BookmarkCheck,
   ChevronDown,
   ChevronRight,
+  EyeOff,
   Search,
   Trash2,
   BrainCircuit,
@@ -17,6 +19,7 @@ import {
   LoaderCircle,
   Plus,
   Quote,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
@@ -27,10 +30,15 @@ import {
   X,
 } from "lucide-react";
 import { ErrorNotice } from "../../components/Common";
+import { MarkdownContent } from "../../components/MarkdownContent";
+import { ChatDietPreview } from "../diet/ChatDietPreview";
+import { PersonalMealOptions } from "../diet/PersonalMealOptions";
+import { meals } from "../diet/types";
+import type { PersonalMealOption } from "../diet/types";
 import {
-  ApiError, cancelRun, deleteConversation, getChatSnapshot, getConversations, getThread,
-  getTrace, restoreConversation, streamChat, subscribeRun, submitConfirmation,
-  normalizePlanItem,
+  ApiError, cancelRun, deleteConversation, forgetThreadTurns, getChatSnapshot, getConversations,
+  getThread, getThreadMemory, getTrace, purgeThreadTurns, restoreConversation, streamChat,
+  subscribeRun, submitConfirmation, normalizePlanItem,
 } from "../../lib/api";
 import {
   asArray, asRecord, firstNumber, firstString, formatDuration,
@@ -44,6 +52,7 @@ import type {
   ConversationSummary,
   MealRecommendation,
   PendingConfirmation,
+  ThreadMemoryState,
   ToolActivity,
   TraceRun,
 } from "../../types";
@@ -59,25 +68,96 @@ const promptSuggestions = [
 
 const componentLabels: Record<string, string> = {
   supervisor: "Supervisor 编排",
+  memory_load: "读取对话记忆",
+  context_prepare: "检查上下文预算",
+  summarize: "整理滚动摘要",
+  context_freeze: "锁定对话上下文",
+  history_recall: "检索历史记录",
+  memory_finalize: "保存会话记录",
+  intent: "IntentAgent 理解需求",
   intent_agent: "IntentAgent 理解需求",
   intentagent: "IntentAgent 理解需求",
   clarify: "补全必要信息",
   clarify_node: "补全必要信息",
+  planner: "PlannerAgent 制定计划",
   planner_agent: "PlannerAgent 制定计划",
   planneragent: "PlannerAgent 制定计划",
+  recommendation: "RecommendationAgent 生成建议",
   recommendation_agent: "RecommendationAgent 生成建议",
   recommendationagent: "RecommendationAgent 生成建议",
+  risk: "RiskGuard 安全检查",
   risk_guard: "RiskGuard 安全检查",
   output_guard: "OutputGuard 输出检查",
+  tool: "执行工具",
   tool_executor: "执行工具",
+  diet_tools: "处理饮食数据",
+  diet_commit: "确认饮食写入",
   search_meals: "检索候选餐食",
+  search_foods: "检索食物资料",
   get_nutrition: "查询营养数据",
   get_recipe: "查询菜谱做法",
   get_user_profile: "读取用户画像",
+  get_user_feedback: "读取饮食反馈",
   get_weather_context: "读取天气场景",
+  get_recommendation_context: "读取个人摄入与目标",
+  get_diet_logs: "查询饮食记录",
+  get_meal_plans: "读取周餐单",
+  get_nutrition_targets: "读取营养目标",
+  search_personal_recipes: "检索私人食谱",
+  get_personal_recipe: "读取私人食谱详情",
+  prepare_intake_draft: "准备饮食草稿",
+  prepare_diet_log_change: "准备记录修改",
+  prepare_meal_plan_change: "准备餐单调整",
+  prepare_target_change: "准备目标调整",
+  prepare_personal_recipe_change: "准备私人食谱变更",
   create_meal_plan: "写入饮食计划",
   record_feedback: "记录用户反馈",
+  update_user_profile: "更新饮食偏好",
+  manage_user_memory: "管理长期记忆",
   query_dietary_guidelines: "查询饮食指南",
+};
+
+const profileFieldLabels: Record<string, string> = {
+  display_name: "姓名",
+  location: "所在城市",
+  health_goals: "健康目标",
+  preferences: "口味偏好",
+  cuisines: "菜系偏好",
+  dislikes: "不喜欢的食物",
+  allergens: "过敏原",
+  dietary_tags: "饮食限制",
+};
+
+const profileOpLabels: Record<string, string> = {
+  add: "+ 新增",
+  remove: "- 移除",
+  clear: "清空",
+  set: "设为",
+};
+
+const memoryCategoryLabels: Record<string, string> = {
+  cooking_habit: "烹饪习惯",
+  kitchen_equipment: "厨房设备",
+  household: "家庭用餐",
+  routine: "日常作息",
+  taste_note: "口味备注",
+};
+
+const memoryActionLabels: Record<string, string> = {
+  create: "新增长期记忆",
+  add: "新增长期记忆",
+  update: "更新长期记忆",
+  supersede: "替代长期记忆",
+  delete: "删除长期记忆",
+  restore: "恢复长期记忆",
+};
+
+const summaryKindLabels: Record<string, string> = {
+  user: "用户",
+  assistant: "助手",
+  decision: "决定",
+  correction: "更正",
+  pending: "待定",
 };
 
 function makeId(prefix: string): string {
@@ -138,7 +218,7 @@ function normalizeCitations(value: unknown): Citation[] {
       id: (source.id as string | number | undefined) ?? (source.source_id as string | number | undefined),
       title,
       source: firstString(source.source, source.publisher) ?? ({
-        recipe: "来源菜谱", meal: "菜品记录", ingredient: "食材营养数据",
+        recipe: "来源菜谱", meal: "菜品记录", ingredient: "食材营养数据", personal_recipe: "私人食谱",
       } as Record<string, string>)[String(source.source_type)],
       excerpt: firstString(source.excerpt, source.content, source.text),
       score: firstNumber(source.score, source.relevance_score),
@@ -238,8 +318,15 @@ function ChatSession({
   const [error, setError] = useState<string | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [confirmationBusy, setConfirmationBusy] = useState(false);
+  const [verifiedDietPreview, setVerifiedDietPreview] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia("(min-width: 1100px)").matches);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [threadMemory, setThreadMemory] = useState<ThreadMemoryState | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [confirmPurgeTurnId, setConfirmPurgeTurnId] = useState<string | null>(null);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyMode, setHistoryMode] = useState<"history" | "trash">("history");
   const [historyVersion, setHistoryVersion] = useState(0);
@@ -261,6 +348,12 @@ function ChatSession({
   const mountedRef = useRef(true);
   const requestRef = useRef<{ content: string; id: string } | null>(null);
   const confirmationRequestRef = useRef<string | null>(null);
+  const streamStateRef = useRef<{ generationId: string | null; offset: number }>({
+    generationId: null,
+    offset: 0,
+  });
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -276,21 +369,104 @@ function ChatSession({
   }, []);
 
   useEffect(() => {
-    if (pendingConfirmation) setActivityOpen(true);
+    if (pendingConfirmation) {
+      setMemoryOpen(false);
+      setActivityOpen(true);
+    }
   }, [pendingConfirmation]);
 
   useEffect(() => {
-    if (!active || !activityOpen) return;
+    if (!active || (!activityOpen && !memoryOpen)) return;
     const close = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setActivityOpen(false);
+      if (event.key === "Escape") {
+        setActivityOpen(false);
+        setMemoryOpen(false);
+      }
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [active, activityOpen]);
+  }, [active, activityOpen, memoryOpen]);
+
+  const loadThreadMemoryState = async () => {
+    if (connection !== "online") return;
+    setMemoryLoading(true);
+    setMemoryError(null);
+    try {
+      setThreadMemory(await getThreadMemory(threadId));
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 404) {
+        setThreadMemory({
+          threadId,
+          memoryEpoch: 1,
+          rebuildRequired: false,
+          summary: { entries: [] },
+          forgottenTurnIds: [],
+          forgottenMessageIds: [],
+          turns: [],
+        });
+      } else {
+        setMemoryError(caught instanceof Error ? caught.message : "无法读取会话记忆");
+      }
+    } finally {
+      setMemoryLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (active) messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [active, messages]);
+    if (active && memoryOpen && connection === "online") {
+      void loadThreadMemoryState();
+    }
+  }, [active, memoryOpen, connection, threadId, isSending]);
+
+  const handleForgetTurns = async (input: { turnIds?: string[]; resetSummary?: boolean }) => {
+    if (memoryBusy || isSending || confirmationBusy) return;
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      const updated = await forgetThreadTurns(threadId, input);
+      setThreadMemory(updated);
+    } catch (caught) {
+      setMemoryError(caught instanceof Error ? caught.message : "逻辑遗忘失败");
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const handlePurgeTurn = async (turnId: string) => {
+    if (memoryBusy || isSending || confirmationBusy) return;
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      const updated = await purgeThreadTurns(threadId, {
+        turnIds: [turnId],
+        reason: "用户在会话记忆面板手动彻底擦除",
+      });
+      setThreadMemory(updated);
+      setConfirmPurgeTurnId(null);
+      restoredThreadRef.current = null;
+      setRestoreVersion((current) => current + 1);
+    } catch (caught) {
+      setMemoryError(caught instanceof Error ? caught.message : "彻底擦除失败");
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (active && stickToBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({
+        behavior: isSending ? "auto" : "smooth",
+        block: "end",
+      });
+    }
+  }, [active, isSending, messages]);
+
+  const handleMessagesScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    stickToBottomRef.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -326,6 +502,7 @@ function ChatSession({
             createdAt: String(item.created_at),
             traceId: firstString(item.trace_id),
             recommendations: normalizeRecommendations(response.recommendations),
+            personalMealOptions: asArray(response.personal_meal_options) as PersonalMealOption[],
             citations: normalizeCitations(response.citations),
             warnings: normalizeStringList(response.warnings),
             suggestedActions: normalizeStringList(response.suggested_actions),
@@ -340,6 +517,7 @@ function ChatSession({
               "已恢复上次会话中等待确认的操作，请在执行面板中核对后继续。",
             createdAt: new Date().toISOString(),
             recommendations: normalizeRecommendations(finalResponse.recommendations),
+            personalMealOptions: asArray(finalResponse.personal_meal_options) as PersonalMealOption[],
             citations: normalizeCitations(finalResponse.citations),
             warnings: normalizeStringList(finalResponse.warnings),
             suggestedActions:
@@ -512,6 +690,7 @@ function ChatSession({
     if (type === "accepted") {
       currentRunRef.current = String(source.id);
       observedRunRef.current = `${String(source.id)}:${String(source.status)}`;
+      streamStateRef.current = { generationId: null, offset: 0 };
       setActivePhase(source.status === "queued" ? "排队中" : "正在生成");
     }
     const traceId = firstString(source.trace_id, metadata.trace_id);
@@ -524,6 +703,74 @@ function ChatSession({
     if (type === "connection") setActivePhase("连接中断，正在重连");
     if (source.phase === "QUEUED") setActivePhase("排队中");
 
+    if (type === "stream_reset") {
+      const generationId = firstString(source.generation_id) ?? null;
+      streamStateRef.current = { generationId, offset: 0 };
+      const reason = firstString(source.reason);
+      setActivePhase(
+        reason === "revision"
+          ? "正在核对并优化回答"
+          : reason === "recovery"
+          ? "正在恢复生成"
+          : "正在重新生成",
+      );
+      updateAssistant(assistantId, (message) => ({
+        ...message,
+        content: "",
+        isStreaming: true,
+      }));
+      return;
+    }
+
+    const isFinal = ["final", "response", "completed", "complete", "done", "final_response"].includes(type) || Boolean(source.final_response);
+    const isDelta = !isFinal && (type === "delta" || type === "token" || type.includes("delta") || type.includes("token"));
+    if (isDelta) {
+      const rawDelta =
+        typeof source.delta === "string"
+          ? source.delta
+          : typeof source.token === "string"
+          ? source.token
+          : "";
+      if (!rawDelta) return;
+      const generationId = firstString(source.generation_id) ?? null;
+      const eventOffset =
+        typeof source.offset === "number" && Number.isFinite(source.offset)
+          ? source.offset
+          : null;
+      let resetRequired = false;
+      if (
+        generationId &&
+        streamStateRef.current.generationId &&
+        generationId !== streamStateRef.current.generationId
+      ) {
+        streamStateRef.current = { generationId, offset: 0 };
+        resetRequired = true;
+      } else if (generationId && !streamStateRef.current.generationId) {
+        streamStateRef.current.generationId = generationId;
+      }
+      let appendText = rawDelta;
+      if (eventOffset !== null) {
+        const currentOffset = streamStateRef.current.offset;
+        if (eventOffset + rawDelta.length <= currentOffset) {
+          return;
+        }
+        if (eventOffset < currentOffset) {
+          appendText = rawDelta.slice(currentOffset - eventOffset);
+        }
+        streamStateRef.current.offset = eventOffset + rawDelta.length;
+      } else {
+        streamStateRef.current.offset += rawDelta.length;
+      }
+      if (!appendText && !resetRequired) return;
+      setActivePhase("正在输出回答");
+      updateAssistant(assistantId, (message) => ({
+        ...message,
+        content: resetRequired ? appendText : `${message.content}${appendText}`,
+        isStreaming: true,
+      }));
+      return;
+    }
+
     const component = firstString(
       source.tool_name,
       source.agent,
@@ -532,8 +779,16 @@ function ChatSession({
       source.phase,
       source.name,
     );
-    const isStart = type.includes("start") || type.includes("running") || type === "progress";
-    const isEnd = type.includes("end") || type.includes("result") || type.includes("complete") || type.includes("finish");
+    const isEnd =
+      type.includes("end") ||
+      type.includes("result") ||
+      type.includes("complete") ||
+      type.includes("finish") ||
+      source.status === "completed" ||
+      source.status === "success";
+    const isStart =
+      (type.includes("start") || type.includes("running") || type === "progress") &&
+      !isEnd;
     const isFailure = type.includes("error") || type.includes("fail") || source.status === "error" || source.status === "failed";
     const isActivity =
       Boolean(component) &&
@@ -567,12 +822,10 @@ function ChatSession({
     }
 
     const content = extractResponseContent(source);
-    const isDelta = type.includes("delta") || type.includes("token");
-    const isFinal = ["final", "response", "completed", "complete", "done", "final_response"].includes(type) || Boolean(source.final_response);
-    if (content && (isDelta || isFinal || type === "message")) {
+    if ((isFinal || type === "message") && (content !== undefined || isFinal)) {
       updateAssistant(assistantId, (message) => ({
         ...message,
-        content: isDelta ? `${message.content}${content}` : content,
+        content: content !== undefined ? content : message.content,
         isStreaming: !isFinal,
       }));
     }
@@ -588,13 +841,17 @@ function ChatSession({
       source.citations ?? source.sources ?? finalResponse.citations ?? finalResponse.sources,
     );
     const warnings = normalizeStringList(source.warnings ?? finalResponse.warnings);
+    const personalMealOptions = asArray(
+      source.personal_meal_options ?? finalResponse.personal_meal_options,
+    ) as PersonalMealOption[];
     const suggestedActions = source.requires_confirmation === true
       ? []
       : normalizeStringList(source.suggested_actions ?? finalResponse.suggested_actions);
-    if (recommendations.length || citations.length || warnings.length || suggestedActions.length) {
+    if (recommendations.length || personalMealOptions.length || citations.length || warnings.length || suggestedActions.length) {
       updateAssistant(assistantId, (message) => ({
         ...message,
         recommendations: recommendations.length ? recommendations : message.recommendations,
+        personalMealOptions: personalMealOptions.length ? personalMealOptions : message.personalMealOptions,
         citations: citations.length ? citations : message.citations,
         warnings: warnings.length ? warnings : message.warnings,
         suggestedActions: suggestedActions.length ? suggestedActions : message.suggestedActions,
@@ -631,6 +888,7 @@ function ChatSession({
   };
 
   const followRun = async (runId: string, assistantId: string, controller: AbortController) => {
+    streamStateRef.current = { generationId: null, offset: 0 };
     try {
       await subscribeRun(runId, (event) => ingestEvent(event, assistantId), controller.signal);
       if (!mountedRef.current) return;
@@ -676,6 +934,8 @@ function ChatSession({
     setPlanWarnings([]);
     setIsSending(true);
     currentRunRef.current = null;
+    streamStateRef.current = { generationId: null, offset: 0 };
+    stickToBottomRef.current = true;
     setActivePhase("Supervisor 接收请求");
     abortRef.current = new AbortController();
     let confirmationRequested = false;
@@ -768,6 +1028,7 @@ function ChatSession({
       confirmationRequestRef.current ||= crypto.randomUUID();
       const run = await submitConfirmation(
         threadId, approved, pendingConfirmation.id, confirmationRequestRef.current,
+        pendingConfirmation.payload,
       );
       if (!mountedRef.current) return;
       confirmationRequestRef.current = null;
@@ -792,6 +1053,7 @@ function ChatSession({
       const controller = new AbortController();
       abortRef.current = controller;
       await followRun(String(run.id), assistantId, controller);
+      if (mountedRef.current) setActivityOpen(false);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "确认请求失败");
     } finally {
@@ -967,9 +1229,20 @@ function ChatSession({
             <strong title={threadId}>{messages.find((message) => message.role === "user")?.content || "新的饮食对话"}</strong>
           </div>
           <div className="chat-toolbar-actions">
+            <button className={`icon-button${memoryOpen ? " is-selected" : ""}`} type="button"
+              title="会话记忆" aria-label="会话记忆" aria-expanded={memoryOpen}
+              aria-controls="chat-memory" onClick={() => {
+                setActivityOpen(false);
+                setMemoryOpen((open) => !open);
+              }}>
+              <BookmarkCheck size={18} />
+            </button>
             <button className={`icon-button${activityOpen ? " is-selected" : ""}`} type="button"
               title="执行过程" aria-label="执行过程" aria-expanded={activityOpen}
-              aria-controls="chat-activity" onClick={() => setActivityOpen((open) => !open)}>
+              aria-controls="chat-activity" onClick={() => {
+                setMemoryOpen(false);
+                setActivityOpen((open) => !open);
+              }}>
               <Activity size={18} />
               {pendingConfirmation ? <span className="pending-dot" /> : null}
             </button>
@@ -979,7 +1252,7 @@ function ChatSession({
           </div>
         </div>
 
-        <div className="messages" aria-live="polite">
+        <div className="messages" aria-live="polite" ref={messagesContainerRef} onScroll={handleMessagesScroll}>
           {restoring ? <p className="history-loading" role="status">正在恢复会话…</p> : null}
           {messages.length === 0 ? (
             <div className="chat-welcome">
@@ -1011,16 +1284,18 @@ function ChatSession({
                   <div className={`message-content${message.role === "assistant" ? " message-content-prose" : ""}`}>
                     {message.content ? (
                       message.role === "assistant"
-                        ? message.content.split(/\n{2,}/).map((paragraph, index) => (
-                          <Fragment key={index}>
-                            {index > 0 ? "\n\n" : null}
-                            <p>{paragraph}</p>
-                          </Fragment>
-                        ))
+                        ? <MarkdownContent content={message.content} streaming={Boolean(message.isStreaming)} />
                         : message.content
                     ) : <span className="stream-placeholder">正在分析请求…</span>}
                   </div>
 
+                  {message.personalMealOptions?.length ? (
+                    <PersonalMealOptions options={message.personalMealOptions} threadId={threadId}
+                      disabled={connection !== "online" || isSending || restoring || confirmationBusy}
+                      onReplace={message === messages.at(-1) ? (option) => void sendMessage(
+                        `${option.local_date} ${option.meal_type ? meals[option.meal_type] : "下一餐"}，换一组个人份量建议`,
+                      ) : undefined} />
+                  ) : null}
                   {message.recommendations?.length ? (
                     <div className="recommendation-list">
                       {message.recommendations.map((meal, index) => (
@@ -1170,7 +1445,14 @@ function ChatSession({
               </div>
             </div>
             <p>{pendingConfirmation.description}</p>
-            {pendingConfirmation.mealPreview?.length ? (
+            {pendingConfirmation.operation === "diet_preview" ? <ChatDietPreview
+              id={String(pendingConfirmation.payload?.preview_id)}
+              version={Number(pendingConfirmation.payload?.preview_version)}
+              hash={String(pendingConfirmation.payload?.content_hash)}
+              onVerified={setVerifiedDietPreview}
+              onReplace={() => void sendMessage("换一批菜品，重新制定餐单")}
+              busy={confirmationBusy || isSending}
+            /> : pendingConfirmation.mealPreview?.length ? (
               <div className="confirmation-meals">
                 <p>所选整菜营养合计，不代表个人摄入量，不评定每日营养目标。</p>
                 {asArray(asRecord(pendingConfirmation.payload?.quality).daily_totals).map((value) => {
@@ -1193,6 +1475,60 @@ function ChatSession({
                   ))}</ol>
                 </details>
               </div>
+            ) : pendingConfirmation.operation === "update_user_profile" ? (
+              <div className="confirmation-diff-list">
+                {asArray(pendingConfirmation.payload?.operations).length ? (
+                  asArray(pendingConfirmation.payload?.operations).map((rawOp, idx) => {
+                    const op = asRecord(rawOp);
+                    const fieldKey = String(op.field || "");
+                    const opType = String(op.op || "set");
+                    const rawVals = op.values;
+                    const valueText = Array.isArray(rawVals)
+                      ? rawVals.map(String).join("、")
+                      : rawVals !== undefined && rawVals !== null
+                      ? String(rawVals)
+                      : "（清空）";
+                    return (
+                      <div className="confirmation-diff-item" key={`${fieldKey}-${idx}`}>
+                        <span className="status-badge status-neutral">
+                          {profileOpLabels[opType] || opType}
+                        </span>
+                        <strong>{profileFieldLabels[fieldKey] || fieldKey}</strong>
+                        <span>{valueText}</span>
+                      </div>
+                    );
+                  })
+                ) : (
+                  Object.entries(pendingConfirmation.payload || {})
+                    .filter(([key]) => key !== "expected_version")
+                    .map(([key, value]) => (
+                      <div className="confirmation-diff-item" key={key}>
+                        <strong>{profileFieldLabels[key] || key}</strong>
+                        <span>{Array.isArray(value) ? value.join("、") : String(value)}</span>
+                      </div>
+                    ))
+                )}
+              </div>
+            ) : pendingConfirmation.operation === "manage_user_memory" ? (
+              <div className="confirmation-diff-list">
+                <div className="confirmation-diff-item">
+                  <span className="status-badge status-running">
+                    {memoryActionLabels[String(pendingConfirmation.payload?.action || "add")] ||
+                      String(pendingConfirmation.payload?.action || "add")}
+                  </span>
+                  {pendingConfirmation.payload?.category ? (
+                    <span className="status-badge status-neutral">
+                      {memoryCategoryLabels[String(pendingConfirmation.payload.category)] ||
+                        String(pendingConfirmation.payload.category)}
+                    </span>
+                  ) : null}
+                </div>
+                {pendingConfirmation.payload?.content ? (
+                  <p className="memory-preview-content">
+                    {String(pendingConfirmation.payload.content)}
+                  </p>
+                ) : null}
+              </div>
             ) : pendingConfirmation.payload && Object.keys(pendingConfirmation.payload).length ? (
               <dl className="confirmation-payload">
                 {Object.entries(pendingConfirmation.payload).slice(0, 6).map(([key, value]) => (
@@ -1204,7 +1540,7 @@ function ChatSession({
               </dl>
             ) : null}
             <div className="confirmation-actions">
-              <button className="button button-primary" type="button" onClick={() => void handleConfirmation(true)} disabled={confirmationBusy}>
+              <button className="button button-primary" type="button" onClick={() => void handleConfirmation(true)} disabled={confirmationBusy || (pendingConfirmation.operation === "diet_preview" && verifiedDietPreview !== String(pendingConfirmation.payload?.content_hash))}>
                 {confirmationBusy ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}
                 确认执行
               </button>
@@ -1249,6 +1585,122 @@ function ChatSession({
           <span><BrainCircuit size={14} />Agent 决策</span>
           <span><Wrench size={14} />工具调用</span>
           <span><ShieldCheck size={14} />安全校验</span>
+        </div>
+      </aside>
+
+      {memoryOpen ? <button className="activity-scrim" type="button" aria-label="收起会话记忆" onClick={() => setMemoryOpen(false)} /> : null}
+      <aside id="chat-memory" className="activity-panel memory-drawer" aria-label="会话记忆面板" hidden={!memoryOpen}>
+        <div className="activity-panel-heading">
+          <div>
+            <h2>会话记忆</h2>
+          </div>
+          <span className="run-state">
+            记忆版次 v{threadMemory?.memoryEpoch ?? 1}
+          </span>
+          <button className="icon-button" type="button" title="刷新会话记忆" aria-label="刷新会话记忆"
+            disabled={memoryLoading || memoryBusy || connection !== "online"}
+            onClick={() => void loadThreadMemoryState()}>
+            <RefreshCw size={15} className={memoryLoading ? "spin" : ""} />
+          </button>
+          <button className="icon-button" type="button" title="关闭会话记忆" aria-label="关闭会话记忆"
+            onClick={() => setMemoryOpen(false)}><X size={18} /></button>
+        </div>
+
+        <div className="memory-drawer-body">
+          {memoryError ? <ErrorNotice message={memoryError} /> : null}
+          {threadMemory?.rebuildRequired ? (
+            <div className="notice notice-warning" role="status">
+              <ShieldCheck size={16} />
+              <div><p>该会话已标记为“下轮对话受控重建”，旧摘要不会再次注入模型。</p></div>
+            </div>
+          ) : null}
+
+          <section className="memory-drawer-section">
+            <div className="memory-drawer-subheading">
+              <strong>滚动摘要</strong>
+              {threadMemory?.summary.entries.length ? (
+                <button className="button button-secondary button-compact" type="button"
+                  disabled={memoryBusy || isSending || confirmationBusy}
+                  onClick={() => void handleForgetTurns({ resetSummary: true })}>
+                  <RotateCcw size={13} />重置摘要
+                </button>
+              ) : null}
+            </div>
+            {threadMemory?.summary.entries.length ? (
+              <ul className="memory-summary-list">
+                {threadMemory.summary.entries.map((entry, idx) => (
+                  <li key={`${entry.kind}-${idx}`}>
+                    <span className="status-badge status-neutral">
+                      {summaryKindLabels[entry.kind] || entry.kind}
+                    </span>
+                    <p>{entry.text}</p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">当前暂无压缩摘要，模型直接使用最近原始对话。</p>
+            )}
+          </section>
+
+          <section className="memory-drawer-section">
+            <div className="memory-drawer-subheading">
+              <strong>轮次记忆控制（{threadMemory?.turns.length ?? 0} 轮）</strong>
+            </div>
+            <p className="muted">「忘掉这段」仅从模型记忆与召回中移除并保留原文；「彻底擦除」将物理删除原文、检查点与向量。</p>
+            {memoryLoading && !threadMemory ? (
+              <p className="muted">正在读取会话轮次…</p>
+            ) : threadMemory && threadMemory.turns.length > 0 ? (
+              <ul className="memory-turns-list">
+                {threadMemory.turns.map((turn, index) => (
+                  <li key={turn.turnId} className={`memory-turn-card${turn.forgotten ? " is-forgotten" : ""}`}>
+                    <div className="memory-turn-header">
+                      <strong>第 {index + 1} 轮</strong>
+                      {turn.forgotten ? (
+                        <span className="status-badge status-running">已逻辑遗忘</span>
+                      ) : (
+                        <span className="status-badge status-success">记忆中</span>
+                      )}
+                    </div>
+                    <p className="memory-turn-excerpt">问：{turn.userExcerpt || "（系统/确认）"}</p>
+                    {turn.assistantExcerpt ? (
+                      <p className="memory-turn-excerpt">答：{turn.assistantExcerpt}</p>
+                    ) : null}
+                    <div className="memory-card-actions">
+                      {!turn.forgotten ? (
+                        <button className="button button-secondary button-compact" type="button"
+                          disabled={memoryBusy || isSending || confirmationBusy}
+                          onClick={() => void handleForgetTurns({ turnIds: [turn.turnId] })}>
+                          <EyeOff size={13} />忘掉这段
+                        </button>
+                      ) : null}
+                      {confirmPurgeTurnId === turn.turnId ? (
+                        <>
+                          <button className="button button-primary button-compact" type="button"
+                            disabled={memoryBusy || isSending || confirmationBusy}
+                            onClick={() => void handlePurgeTurn(turn.turnId)}>
+                            <Check size={13} />确认擦除
+                          </button>
+                          <button className="button button-secondary button-compact" type="button"
+                            disabled={memoryBusy}
+                            onClick={() => setConfirmPurgeTurnId(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button className="button button-secondary button-compact" type="button"
+                          disabled={memoryBusy || isSending || confirmationBusy}
+                          onClick={() => setConfirmPurgeTurnId(turn.turnId)}>
+                          <Trash2 size={13} />彻底擦除
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">当前会话尚无持久化轮次。</p>
+            )}
+          </section>
         </div>
       </aside>
     </div>

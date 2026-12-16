@@ -6,6 +6,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from nutripilot.domain.personal_meal import PersonalMealOption
+
 IngredientTerm = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
 ]
@@ -55,10 +57,18 @@ class MealRecommendation(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class DietMemoryReference(BaseModel):
+    state: str
+    object_ids: list[str] = Field(default_factory=list)
+
+
 class FinalResponse(BaseModel):
     status: str = "completed"
     message: str
+    unverified_partial: bool = False
     recommendations: list[MealRecommendation] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     suggested_actions: list[str] = Field(default_factory=list)
+    diet_context: DietMemoryReference | None = None
+    personal_meal_options: list[PersonalMealOption] = Field(default_factory=list)

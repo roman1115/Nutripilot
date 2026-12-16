@@ -47,6 +47,7 @@ async def test_graph_runs_three_workers_and_real_tool_loop() -> None:
         "get_user_feedback",
         "get_weather_context",
         "search_meals",
+        "search_personal_recipes",
     }
 
 

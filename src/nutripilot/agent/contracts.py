@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from nutripilot.domain.chat_history import HistorySearchQuery
 from nutripilot.domain.enums import Intent
 from nutripilot.domain.models import IngredientGroup, IngredientTerm
+from nutripilot.tools.local.diet_models import DIET_ARGUMENT_MODELS
 from nutripilot.tools.models import ToolCall
 
 
@@ -69,11 +72,117 @@ class AnswerTask(BaseModel):
     recommendation_count: int | None = Field(default=None, ge=1, le=3)
     nutrient_preference: Literal["lower_fat", "higher_protein"] | None = None
     needs_nutrition: bool = False
+    meal_context: Literal["personal", "generic"] | None = None
+    meal_date: date | None = None
+    meal_calorie_limit: Decimal | None = Field(default=None, gt=0, le=10000)
+    meal_protein_minimum: Decimal | None = Field(default=None, ge=0, le=1000)
 
     @field_validator("meal_ids", mode="before")
     @classmethod
     def empty_reference_is_not_an_object(cls, value: Any) -> Any:
         return [] if value is None else value
+
+
+class HistoryQuery(BaseModel):
+    """Structured query emitted by IntentAgent for hybrid PG + Qdrant recall."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keywords: list[str] = Field(default_factory=list, max_length=6)
+    date_from: date | None = None
+    date_to: date | None = None
+    meal_name: str | None = Field(default=None, min_length=1, max_length=80)
+    scope: Literal["current_thread", "all_threads"] = "current_thread"
+    semantic_query: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("keywords", mode="before")
+    @classmethod
+    def clean_keywords(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        cleaned: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if text and text not in cleaned:
+                cleaned.append(text[:80])
+        return cleaned[:6]
+
+    @field_validator("meal_name", "semantic_query", mode="before")
+    @classmethod
+    def clean_optional_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def require_filter_or_semantic(self) -> HistoryQuery:
+        if (
+            not self.keywords
+            and self.meal_name is None
+            and self.date_from is None
+            and self.date_to is None
+            and self.semantic_query is None
+        ):
+            raise ValueError("history_query 至少需提供关键词、日期、菜名或语义描述之一。")
+        if (
+            self.date_from is not None
+            and self.date_to is not None
+            and self.date_from > self.date_to
+        ):
+            raise ValueError("history_query 的 date_from 不能晚于 date_to。")
+        return self
+
+
+_CROSS_THREAD_TERMS = (
+    "其他会话",
+    "其它会话",
+    "别的会话",
+    "跨会话",
+    "所有会话",
+    "之前聊过",
+    "以前聊过",
+    "上次那个会话",
+    "另一个会话",
+)
+
+
+def normalize_history_query(
+    raw: str | HistoryQuery | dict[str, Any] | None, *, user_message: str = ""
+) -> HistorySearchQuery | None:
+    """Coerce legacy string or structured HistoryQuery into HistorySearchQuery."""
+
+    if raw is None:
+        return None
+    cross_hint = any(term in user_message for term in _CROSS_THREAD_TERMS)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        return HistorySearchQuery(
+            keywords=[text[:80]],
+            scope="all_threads" if cross_hint else "current_thread",
+            semantic_query=text[:200],
+        )
+    parsed = raw if isinstance(raw, HistoryQuery) else HistoryQuery.model_validate(raw)
+    scope: Literal["current_thread", "all_threads"] = (
+        "all_threads" if parsed.scope == "all_threads" or cross_hint else "current_thread"
+    )
+    semantic_query = parsed.semantic_query
+    if not semantic_query:
+        parts = [*([parsed.meal_name] if parsed.meal_name else []), *parsed.keywords]
+        if parts:
+            semantic_query = " ".join(parts)[:200]
+    return HistorySearchQuery(
+        keywords=list(parsed.keywords),
+        date_from=parsed.date_from,
+        date_to=parsed.date_to,
+        meal_name=parsed.meal_name,
+        scope=scope,
+        semantic_query=semantic_query,
+    )
 
 
 class IntentOutput(BaseModel):
@@ -87,7 +196,20 @@ class IntentOutput(BaseModel):
     missing_slots: list[str] = Field(default_factory=list)
     notes: str = ""
     answer_task: AnswerTask = Field(default_factory=AnswerTask)
-    history_query: str | None = Field(default=None, min_length=1, max_length=80)
+    history_query: HistoryQuery | str | None = Field(default=None)
+    diet_operation: Literal[
+        "query", "intake", "log_change", "plan_change", "target_change", "recipe_change"
+    ] | None = None
+
+    @field_validator("history_query", mode="before")
+    @classmethod
+    def coerce_history_query(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            return stripped[:80]
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -139,6 +261,8 @@ class PlannerOutput(BaseModel):
                         f"{call.name}不支持参数：{','.join(sorted(unknown))}；"
                         f"仅允许：{','.join(properties)}。删除未知参数，不自行扩展工具。"
                     )
+            if call.name in DIET_ARGUMENT_MODELS:
+                DIET_ARGUMENT_MODELS[call.name].model_validate(call.arguments)
         return self
 
 
@@ -210,8 +334,8 @@ class NutritionCalculation(BaseModel):
 class RecommendationDraft(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Literal["completed", "degraded"] = "completed"
     message: str = Field(min_length=1, max_length=6000)
+    status: Literal["completed", "degraded"] = "completed"
     recommendations: list[RecommendationChoice] = Field(default_factory=list, max_length=3)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     calculations: list[NutritionCalculation] = Field(default_factory=list, max_length=6)

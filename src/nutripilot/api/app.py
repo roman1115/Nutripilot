@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, cast
-from uuid import uuid4
+from typing import Any, Literal, NoReturn, cast
+from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from nutripilot.agent.state import AgentState
 from nutripilot.api.access import AccessMiddleware
+from nutripilot.api.diet import DietHTTPMiddleware, register_diet_errors
+from nutripilot.api.diet import router as diet_router
 from nutripilot.api.schemas import (
     ChatRequest,
     ChatResponse,
@@ -24,6 +27,8 @@ from nutripilot.api.schemas import (
     ProfileUpdateRequest,
     RunConfirmationRequest,
     RunRequest,
+    ThreadMemoryForgetRequest,
+    ThreadMemoryPurgeTurnsRequest,
 )
 from nutripilot.application import (
     ApplicationContainer,
@@ -38,12 +43,45 @@ from nutripilot.application.chat_service import (
 )
 from nutripilot.application.evaluation_service import EvaluationBusyError
 from nutripilot.application.runtime import start_container, stop_container
+from nutripilot.domain.user_memory import (
+    MemoryCategory,
+    UserMemory,
+    UserMemoryCreateRequest,
+    UserMemoryPatchRequest,
+)
 from nutripilot.evaluation import EvalReport, load_dataset
 from nutripilot.infrastructure.chat_tasks import QueueFullError, RequestConflictError
 from nutripilot.paths import project_root
 from nutripilot.retrieval.catalog import calculate_recipe
 from nutripilot.tools.errors import ToolRuntimeError
 from nutripilot.tools.local.models import FeedbackRecord, RecordFeedbackArgs, UserProfile
+
+
+def _parse_optional_if_match(value: str | None) -> int | None:
+    if value is None:
+        return None
+    match = re.fullmatch(r'(?:"([1-9][0-9]*)"|([1-9][0-9]*))', value.strip())
+    if match is None:
+        raise HTTPException(422, detail={"code": "INVALID_VERSION", "message": "版本格式无效。"})
+    return int(match.group(1) or match.group(2))
+
+
+def _raise_memory_tool_error(exc: ToolRuntimeError) -> NoReturn:
+    status = 400
+    if exc.code in {"MEMORY_CATEGORY_FORBIDDEN", "MEMORY_POLICY_BLOCKED", "MEMORY_INVALID_CONTENT"}:
+        status = 422
+    elif exc.code in {
+        "MEMORY_VERSION_CONFLICT",
+        "MEMORY_LIMIT_EXCEEDED",
+        "PROFILE_VERSION_CONFLICT",
+    }:
+        status = 409
+    elif exc.code in {"MEMORY_NOT_FOUND", "FEEDBACK_NOT_FOUND"}:
+        status = 404
+    raise HTTPException(
+        status_code=status,
+        detail={"code": exc.code, "message": exc.safe_message, "details": exc.details},
+    ) from exc
 
 
 def create_app(container: ApplicationContainer | None = None) -> FastAPI:
@@ -63,7 +101,10 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.container = container or build_container()
+    app.include_router(diet_router)
+    register_diet_errors(app)
     app.add_middleware(AccessMiddleware, settings=app.state.container.settings)
+    app.add_middleware(DietHTTPMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app.state.container.settings.web_origins,
@@ -93,21 +134,27 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
     @app.exception_handler(RequestConflictError)
     async def request_conflict(request: Request, exc: RequestConflictError) -> Any:
         from fastapi.responses import JSONResponse
+
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(QueueFullError)
     async def queue_full(request: Request, exc: QueueFullError) -> Any:
         from fastapi.responses import JSONResponse
+
         return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.post("/api/v1/threads/{thread_id}/runs", status_code=202, tags=["chat"])
     async def submit_run(
-        thread_id: str, payload: RunRequest,
-        user_id: int = Depends(get_user_id), service: ChatRunService = Depends(runs),
+        thread_id: str,
+        payload: RunRequest,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
     ) -> dict[str, Any]:
         try:
             return await service.submit(
-                user_id=user_id, thread_id=thread_id, message=payload.message,
+                user_id=user_id,
+                thread_id=thread_id,
+                message=payload.message,
                 request_key=payload.request_id,
             )
         except ThreadNotFoundError as exc:
@@ -117,13 +164,20 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.post("/api/v1/threads/{thread_id}/confirm", status_code=202, tags=["chat"])
     async def submit_confirmation(
-        thread_id: str, payload: RunConfirmationRequest,
-        user_id: int = Depends(get_user_id), service: ChatRunService = Depends(runs),
+        thread_id: str,
+        payload: RunConfirmationRequest,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
     ) -> dict[str, Any]:
         try:
             return await service.submit(
-                user_id=user_id, thread_id=thread_id, approved=payload.approved,
-                confirmation_id=payload.confirmation_id, request_key=payload.request_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                approved=payload.approved,
+                confirmation_id=payload.confirmation_id,
+                request_key=payload.request_id,
+                preview_version=payload.preview_version,
+                content_hash=payload.content_hash,
             )
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -132,7 +186,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.get("/api/v1/runs/{run_id}", tags=["chat"])
     async def get_run(
-        run_id: str, user_id: int = Depends(get_user_id),
+        run_id: str,
+        user_id: int = Depends(get_user_id),
         service: ChatRunService = Depends(runs),
     ) -> dict[str, Any]:
         try:
@@ -142,7 +197,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.post("/api/v1/runs/{run_id}/cancel", tags=["chat"])
     async def cancel_run(
-        run_id: str, user_id: int = Depends(get_user_id),
+        run_id: str,
+        user_id: int = Depends(get_user_id),
         service: ChatRunService = Depends(runs),
     ) -> dict[str, Any]:
         try:
@@ -152,9 +208,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.get("/api/v1/runs/{run_id}/events", tags=["chat"])
     async def run_events(
-        run_id: str, after: int = Query(default=0, ge=0),
+        run_id: str,
+        after: int = Query(default=0, ge=0),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-        user_id: int = Depends(get_user_id), service: ChatRunService = Depends(runs),
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
     ) -> StreamingResponse:
         try:
             await asyncio.to_thread(service.store.get, run_id, user_id)
@@ -175,9 +233,14 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                 else:
                     yield f"id: {event['id']}\n" + _sse(event["type"], event["data"])
 
-        return StreamingResponse(events(), media_type="text/event-stream", headers={
-            "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
-        })
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/health/live", tags=["health"])
     async def live() -> dict[str, str]:
@@ -189,7 +252,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         active = container.settings
         worker_ready = (
             await asyncio.to_thread(container.chat_runs.store.worker_ready)
-            if container.chat_runs else False
+            if container.chat_runs
+            else False
         )
         return {
             "status": "ready" if worker_ready else "worker_unavailable",
@@ -206,7 +270,9 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
             "rerank_model": active.rerank_model,
             "storage": "postgresql" if active.uses_external_infrastructure else "memory",
             "mcp_transport": (
-                "streamable-http" if active.uses_external_infrastructure else "in-process"
+                "streamable-http"
+                if active.uses_external_infrastructure and active.mcp_enabled
+                else "in-process"
             ),
         }
 
@@ -220,14 +286,17 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         try:
             if container.chat_runs:
                 run = await container.chat_runs.submit(
-                    user_id=payload.user_id, message=payload.message,
+                    user_id=payload.user_id,
+                    message=payload.message,
                     thread_id=payload.thread_id or str(uuid4()),
                     request_key=payload.request_id or str(uuid4()),
                 )
                 state = await container.chat_runs.wait(run, payload.user_id)
             else:
                 state = await container.chat_service.chat(
-                    user_id=payload.user_id, message=payload.message, thread_id=payload.thread_id,
+                    user_id=payload.user_id,
+                    message=payload.message,
+                    thread_id=payload.thread_id,
                 )
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -269,12 +338,13 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         items = [
             ingredient
             for ingredient in container.food_catalog.ingredients
-            if query in " ".join(
+            if query
+            in " ".join(
                 [ingredient.name, ingredient.source_description, *ingredient.aliases]
             ).casefold()
         ]
         return {
-            "items": [item.model_dump(mode="json") for item in items[offset:offset + limit]],
+            "items": [item.model_dump(mode="json") for item in items[offset : offset + limit]],
             "total": len(items),
             "limit": limit,
             "offset": offset,
@@ -308,7 +378,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
             and (status is None or recipe.status == status)
         ]
         return {
-            "items": [item.model_dump(mode="json") for item in items[offset:offset + limit]],
+            "items": [item.model_dump(mode="json") for item in items[offset : offset + limit]],
             "total": len(items),
             "limit": limit,
             "offset": offset,
@@ -332,7 +402,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
             **recipe.model_dump(mode="json"),
             "source": next(
                 item.model_dump(mode="json")
-                for item in catalog.sources if item.id == recipe.source_id
+                for item in catalog.sources
+                if item.id == recipe.source_id
             ),
             "nutrition": nutrition.model_dump(mode="json") if nutrition else None,
         }
@@ -348,7 +419,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
         if container.chat_runs:
             try:
                 run = await container.chat_runs.submit(
-                    user_id=payload.user_id, message=payload.message,
+                    user_id=payload.user_id,
+                    message=payload.message,
                     thread_id=payload.thread_id or str(uuid4()),
                     request_key=payload.request_id or str(uuid4()),
                 )
@@ -365,7 +437,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     else:
                         yield f"id: {event['id']}\n" + _sse(event["type"], event["data"])
 
-            return StreamingResponse(durable_events(), media_type="text/event-stream")
+            return StreamingResponse(
+                durable_events(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         async def events() -> AsyncIterator[str]:
             try:
@@ -387,7 +463,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
             except ThreadBusyError:
                 yield _sse("error", {"message": "该会话已有请求正在执行，请等待或停止。"})
 
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/v1/chat/{thread_id}/confirm", response_model=ChatResponse, tags=["chat"])
     async def confirm(
@@ -407,14 +487,23 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     str(calls[0]["call_id"]) if calls else None
                 )
                 run = await container.chat_runs.submit(
-                    user_id=payload.user_id, thread_id=thread_id, approved=payload.approved,
-                    confirmation_id=confirmation_id, request_key=str(uuid4()),
+                    user_id=payload.user_id,
+                    thread_id=thread_id,
+                    approved=payload.approved,
+                    confirmation_id=confirmation_id,
+                    request_key=str(uuid4()),
+                    preview_version=payload.preview_version,
+                    content_hash=payload.content_hash,
                 )
                 state = await container.chat_runs.wait(run, payload.user_id)
             else:
                 state = await container.chat_service.confirm(
-                    thread_id=thread_id, user_id=payload.user_id,
-                    approved=payload.approved, confirmation_id=payload.confirmation_id,
+                    thread_id=thread_id,
+                    user_id=payload.user_id,
+                    approved=payload.approved,
+                    confirmation_id=payload.confirmation_id,
+                    preview_version=payload.preview_version,
+                    content_hash=payload.content_hash,
                 )
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -470,7 +559,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.delete("/api/v1/threads/{thread_id}", status_code=204, tags=["chat"])
     async def delete_thread(
-        thread_id: str, user_id: int = Depends(get_user_id),
+        thread_id: str,
+        user_id: int = Depends(get_user_id),
         service: ChatRunService = Depends(runs),
     ) -> None:
         try:
@@ -482,13 +572,74 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.post("/api/v1/threads/{thread_id}/restore", status_code=204, tags=["chat"])
     async def restore_thread(
-        thread_id: str, user_id: int = Depends(get_user_id),
+        thread_id: str,
+        user_id: int = Depends(get_user_id),
         service: ChatRunService = Depends(runs),
     ) -> None:
         try:
-            await asyncio.to_thread(service.store.restore_thread, user_id, thread_id)
+            await service.restore_thread(user_id, thread_id)
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在或已超过回收站保留期。") from exc
+
+    @app.get("/api/v1/chat/threads/{thread_id}/memory", tags=["chat"])
+    async def get_thread_memory(
+        thread_id: str,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.get_thread_memory(user_id, thread_id)
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
+
+    @app.post("/api/v1/chat/threads/{thread_id}/memory/forget", tags=["chat"])
+    async def forget_thread_memory(
+        thread_id: str,
+        payload: ThreadMemoryForgetRequest,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.forget_turns(
+                user_id,
+                thread_id,
+                turn_ids=payload.turn_ids,
+                message_ids=payload.message_ids,
+                reset_summary=payload.reset_summary,
+                reason=payload.reason,
+            )
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        except ThreadBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
+
+    @app.post("/api/v1/chat/threads/{thread_id}/memory/purge-turns", tags=["chat"])
+    async def purge_thread_turns(
+        thread_id: str,
+        payload: ThreadMemoryPurgeTurnsRequest,
+        response: Response,
+        user_id: int = Depends(get_user_id),
+        service: ChatRunService = Depends(runs),
+    ) -> dict[str, Any]:
+        try:
+            data = await service.purge_turns(
+                user_id,
+                thread_id,
+                turn_ids=payload.turn_ids,
+                reason=payload.reason,
+            )
+        except ThreadNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Thread not found") from exc
+        except ThreadBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return data
 
     @app.get("/api/v1/threads/{thread_id}/messages", tags=["chat"])
     async def thread_messages(
@@ -513,7 +664,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.get("/api/v1/threads/{thread_id}/snapshot", tags=["chat"])
     async def thread_snapshot(
-        thread_id: str, user_id: int = Depends(get_user_id),
+        thread_id: str,
+        user_id: int = Depends(get_user_id),
         service: ChatRunService = Depends(runs),
     ) -> dict[str, Any]:
         try:
@@ -526,7 +678,9 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                 except ThreadNotFoundError:
                     pass
             return {
-                **(result or {}), "run": bundle["run"], "messages": bundle["messages"],
+                **(result or {}),
+                "run": bundle["run"],
+                "messages": bundle["messages"],
             }
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -551,8 +705,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     return ChatResponse.model_validate(snapshot | {"run": run})
                 if run:
                     return ChatResponse(
-                        thread_id=thread_id, turn_id=run["turn_id"], trace_id=run["trace_id"],
-                        phase="RECEIVED", run=run,
+                        thread_id=thread_id,
+                        turn_id=run["turn_id"],
+                        trace_id=run["trace_id"],
+                        phase="RECEIVED",
+                        run=run,
                     )
             except ThreadNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -581,57 +738,246 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
 
     @app.get("/api/v1/profile", response_model=UserProfile, tags=["profile"])
     async def get_profile(
+        response: Response,
         container: ApplicationContainer = Depends(get_container),
         user_id: int = Depends(get_user_id),
     ) -> UserProfile:
-        return UserProfile.model_validate(await container.data_store.get_user_profile(user_id))
+        from nutripilot.application.diet_compatibility import DietCompatibility
 
-    @app.put("/api/v1/profile", response_model=UserProfile, tags=["profile"])
+        profile = UserProfile.model_validate(await container.data_store.get_user_profile(user_id))
+        merged = await DietCompatibility(container.diet).profile(user_id, profile)
+        response.headers["ETag"] = f'"{merged.profile_version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return merged
+
+    @app.put("/api/v1/profile", response_model=None, tags=["profile"])
     async def update_profile(
         payload: ProfileUpdateRequest,
+        response: Response,
         container: ApplicationContainer = Depends(get_container),
         user_id: int = Depends(get_user_id),
-    ) -> UserProfile:
-        return UserProfile.model_validate(
-            await container.data_store.update_user_profile(user_id, payload.to_domain())
-        )
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Any:
+        from fastapi.responses import JSONResponse
+
+        from nutripilot.application.diet_compatibility import GOAL_FIELDS, DietCompatibility
+
+        if GOAL_FIELDS & payload.model_fields_set:
+            if payload.model_fields_set - GOAL_FIELDS:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "MIXED_PROFILE_UPDATE",
+                        "message": "偏好与营养目标请分别提交，本次未保存任何修改。",
+                    },
+                )
+            if not idempotency_key or not 1 <= len(idempotency_key) <= 100:
+                raise HTTPException(422, detail="目标预览需要1至100字符的Idempotency-Key。")
+            preview = await DietCompatibility(container.diet).prepare_profile_target(
+                user_id,
+                payload.to_domain(),
+                key=idempotency_key,
+            )
+            return JSONResponse(
+                status_code=202,
+                content=preview.model_dump(mode="json"),
+                headers={"Cache-Control": "no-store", "ETag": f'"{preview.version}"'},
+            )
+        header_version = _parse_optional_if_match(if_match)
+        if (
+            header_version is not None
+            and payload.expected_version is not None
+            and header_version != payload.expected_version
+        ):
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "PROFILE_VERSION_CONFLICT",
+                    "message": "请求头版本与请求体版本不一致。",
+                },
+            )
+        domain_update = payload.to_domain()
+        if header_version is not None and domain_update.expected_version is None:
+            domain_update = domain_update.model_copy(update={"expected_version": header_version})
+        try:
+            profile = UserProfile.model_validate(
+                await container.data_store.update_user_profile(
+                    user_id,
+                    domain_update,
+                    source_kind="ui_manual",
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        merged = await DietCompatibility(container.diet).profile(user_id, profile)
+        response.headers["ETag"] = f'"{merged.profile_version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return merged
 
     @app.get("/api/v1/meal-plans", tags=["meal-plans"])
     async def get_meal_plans(
         container: ApplicationContainer = Depends(get_container),
         user_id: int = Depends(get_user_id),
     ) -> list[dict[str, Any]]:
-        plans = await container.data_store.list_plans(user_id)
-        response: list[dict[str, Any]] = []
-        for plan in plans:
-            items: list[dict[str, Any]] = []
-            for index, item in enumerate(plan.items):
-                meal = await container.data_store.get_meal(item.meal_id)
-                items.append(
-                    {
-                        "id": f"{plan.id}:{index}",
-                        "date": item.meal_date.isoformat(),
-                        "meal_type": item.meal_type,
-                        "meal_id": item.meal_id,
-                        "meal_name": meal.name if meal else f"餐食 {item.meal_id}",
-                        "calories": meal.nutrition.calories_kcal if meal else None,
-                        "protein_g": meal.nutrition.protein_g if meal else None,
-                        "nutrition": meal.nutrition.model_dump(mode="json") if meal else None,
-                        "recipe_id": meal.recipe_id if meal else None,
-                        "meal_role": meal.meal_role if meal else None,
-                        "is_active": meal.is_active if meal else False,
-                        "note": item.note,
-                    }
-                )
-            response.append(
-                {
-                    **plan.model_dump(mode="json", exclude={"items"}),
-                    "status": "active",
-                    "end_date": max(item.meal_date for item in plan.items).isoformat(),
-                    "items": items,
-                }
+        from nutripilot.application.diet_compatibility import DietCompatibility
+
+        return await DietCompatibility(container.diet).plans(user_id)
+
+    @app.get("/api/v1/feedback", response_model=list[FeedbackRecord], tags=["feedback"])
+    async def list_feedback(
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> list[FeedbackRecord]:
+        response.headers["Cache-Control"] = "no-store"
+        records = await container.data_store.list_feedback(user_id)
+        return [FeedbackRecord.model_validate(item) for item in records]
+
+    @app.post(
+        "/api/v1/feedback/{feedback_id}/revoke",
+        response_model=FeedbackRecord,
+        tags=["feedback"],
+    )
+    async def revoke_feedback(
+        feedback_id: str,
+        response: Response,
+        reason: str | None = Query(default=None, max_length=200),
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> FeedbackRecord:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            revoked = await container.data_store.revoke_feedback(
+                user_id, feedback_id, reason=reason
             )
-        return response
+            return FeedbackRecord.model_validate(revoked)
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+
+    @app.get("/api/v1/memories", response_model=list[UserMemory], tags=["memories"])
+    async def list_memories(
+        response: Response,
+        category: MemoryCategory | None = Query(default=None),
+        include_superseded: bool = Query(default=False),
+        include_deleted: bool = Query(default=False),
+        query: str | None = Query(default=None, max_length=100),
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> list[UserMemory]:
+        response.headers["Cache-Control"] = "no-store"
+        memories = await container.data_store.list_user_memories(
+            user_id,
+            category=category,
+            include_superseded=include_superseded,
+            include_deleted=include_deleted,
+            query=query,
+        )
+        return [UserMemory.model_validate(item) for item in memories]
+
+    @app.post(
+        "/api/v1/memories", response_model=UserMemory, status_code=201, tags=["memories"]
+    )
+    async def create_memory(
+        payload: UserMemoryCreateRequest,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> UserMemory:
+        try:
+            created = UserMemory.model_validate(
+                await container.data_store.create_user_memory(
+                    user_id,
+                    category=payload.category,
+                    content=payload.content,
+                    source_kind="ui_manual",
+                    supersedes_id=payload.supersedes_id,
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{created.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return created
+
+    @app.patch("/api/v1/memories/{memory_id}", response_model=UserMemory, tags=["memories"])
+    async def update_memory(
+        memory_id: UUID,
+        payload: UserMemoryPatchRequest,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> UserMemory:
+        header_version = _parse_optional_if_match(if_match)
+        if (
+            header_version is not None
+            and payload.expected_version is not None
+            and header_version != payload.expected_version
+        ):
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "MEMORY_VERSION_CONFLICT",
+                    "message": "请求头版本与请求体版本不一致。",
+                },
+            )
+        expected = header_version if header_version is not None else payload.expected_version
+        try:
+            updated = UserMemory.model_validate(
+                await container.data_store.update_user_memory(
+                    user_id,
+                    memory_id,
+                    category=payload.category,
+                    content=payload.content,
+                    expected_version=expected,
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{updated.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return updated
+
+    @app.delete("/api/v1/memories/{memory_id}", response_model=UserMemory, tags=["memories"])
+    async def delete_memory(
+        memory_id: UUID,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> UserMemory:
+        expected = _parse_optional_if_match(if_match)
+        try:
+            deleted = UserMemory.model_validate(
+                await container.data_store.delete_user_memory(
+                    user_id, memory_id, expected_version=expected
+                )
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{deleted.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return deleted
+
+    @app.post(
+        "/api/v1/memories/{memory_id}/restore", response_model=UserMemory, tags=["memories"]
+    )
+    async def restore_memory(
+        memory_id: UUID,
+        response: Response,
+        container: ApplicationContainer = Depends(get_container),
+        user_id: int = Depends(get_user_id),
+    ) -> UserMemory:
+        try:
+            restored = UserMemory.model_validate(
+                await container.data_store.restore_user_memory(user_id, memory_id)
+            )
+        except ToolRuntimeError as exc:
+            _raise_memory_tool_error(exc)
+        response.headers["ETag"] = f'"{restored.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return restored
 
     @app.post("/api/v1/feedback", response_model=FeedbackRecord, tags=["feedback"])
     async def record_feedback(

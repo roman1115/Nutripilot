@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -23,19 +23,20 @@ from nutripilot.application.history import (
     ConversationStore,
     ConversationSummary,
 )
+from nutripilot.domain.chat_history import (
+    InvalidConfirmationStateError as InvalidConfirmationStateError,
+)
+from nutripilot.domain.chat_history import (
+    ThreadBusyError as ThreadBusyError,
+)
+from nutripilot.domain.chat_history import (
+    ThreadNotFoundError as ThreadNotFoundError,
+)
 from nutripilot.domain.enums import Intent, Phase
 
-
-class ThreadNotFoundError(LookupError):
-    pass
-
-
-class InvalidConfirmationStateError(ValueError):
-    pass
-
-
-class ThreadBusyError(RuntimeError):
-    pass
+if TYPE_CHECKING:
+    from nutripilot.application.diet_parsing import DietParsingService
+    from nutripilot.memory.vector_index import ChatMemoryIndexer
 
 
 class ChatService:
@@ -49,6 +50,8 @@ class ChatService:
         self.graph = graph
         self.history = history
         self.timezone_name = timezone_name
+        self.diet_parsing: DietParsingService | None = None
+        self.memory_indexer: ChatMemoryIndexer | None = None
         ZoneInfo(timezone_name)
         self._active: dict[str, tuple[int, asyncio.Task[Any]]] = {}
 
@@ -140,19 +143,8 @@ class ChatService:
                 "trace_id": state["trace_id"],
             },
         )
-        async for node, update in self.graph.astream_updates(state, config):
-            yield (
-                "progress",
-                {
-                    "component": node,
-                    "node": node,
-                    "status": "completed",
-                    "phase": update.get("phase"),
-                    "thread_id": state["thread_id"],
-                    "turn_id": state["turn_id"],
-                    "trace_id": state["trace_id"],
-                },
-            )
+        async for event_type, payload in self.graph.astream_updates(state, config):
+            yield event_type, payload
         final = await self.graph.aget_state(config)
         if final is None:
             raise RuntimeError("The Agent graph completed without a checkpointed state.")
@@ -174,6 +166,67 @@ class ChatService:
         previous = await self.graph.aget_state(config)
         if previous is not None and previous.get("user_id") != user_id:
             raise ThreadNotFoundError(thread_id)
+        ref = previous.get("pending_diet_preview_ref") if previous else None
+        if (
+            previous
+            and ref
+            and message.strip()
+            in {
+                "确认保存",
+                "确认删除",
+                "确认恢复",
+                "确认设置",
+                "确认停用",
+            }
+        ):
+            if self.graph.diet_commit is None:
+                raise InvalidConfirmationStateError("饮食确认服务不可用。")
+            preview = await self.graph.diet_commit.validate(
+                previous,
+                preview_version=ref["version"],
+                content_hash=ref["hash"],
+            )
+            operation = preview.content.operation
+            expected = {
+                "log_delete": "确认删除",
+                "log_restore": "确认恢复",
+                "target_set": "确认设置",
+                "target_correct": "确认设置",
+                "target_stop": "确认停用",
+                "personal_recipe_delete": "确认删除",
+                "personal_recipe_restore": "确认恢复",
+            }.get(operation, "确认保存")
+            if message.strip() != expected:
+                raise InvalidConfirmationStateError(f"当前操作请核对预览后回复“{expected}”。")
+            decision_turn = turn_id or str(uuid4())
+            if self.history and persist:
+                await asyncio.to_thread(
+                    self.history.append,
+                    user_id,
+                    thread_id,
+                    ConversationMessage(id=f"{decision_turn}:user", role="user", content=message),
+                )
+            return AgentState(
+                thread_id=thread_id,
+                trace_id=trace_id or str(uuid4()),
+                turn_id=decision_turn,
+                user_id=user_id,
+                phase="AWAITING_CONFIRMATION",
+                confirmation_decision=True,
+                response_created_at=0,
+                memory_finalized_run_id=None,
+                pending_diet_preview_ref=ref,
+                current_date=previous["current_date"],
+                user_message=message.strip(),
+                messages=[
+                    HumanMessage(
+                        id=f"{decision_turn}:user",
+                        content=message.strip(),
+                        additional_kwargs={"turn_id": decision_turn},
+                    )
+                ],
+                diet_submission_anchor=previous.get("diet_submission_anchor", {}),
+            ), config
         state = new_agent_state(
             message=message,
             user_id=user_id,
@@ -182,59 +235,110 @@ class ChatService:
             trace_id=trace_id,
             current_date=today_in_timezone(self.timezone_name),
         )
+        from nutripilot.domain.diet import SubmissionAnchor
+
+        zone = self.timezone_name
+        now = datetime.now(UTC)
+        if self.graph.diet_commit:
+            diet = self.graph.diet_commit.diet
+            now = diet.clock()
+            async with diet.store.transaction(user_id, default_timezone=zone) as tx:
+                zone = tx.state.timezone
+        anchor = SubmissionAnchor.capture(now, zone)
+        state["diet_submission_anchor"] = anchor.model_dump(mode="json")
+        state["current_date"] = anchor.anchor_local_date.isoformat()
+        if previous:
+            previous_response = previous.get("final_response") or {}
+            options = previous_response.get("personal_meal_options") or []
+            if options:
+                state["previous_personal_options"] = options
+                state["previous_personal_task"] = previous.get("answer_task", {})
+                state["previous_personal_scope"] = {
+                    key: options[0][key] for key in ("local_date", "meal_type")
+                }
         # Existing thread memory is updated by the graph, never overwritten by turn defaults.
         for field in (
-            "memory_summary", "messages", "history_loaded_through",
-            "recent_messages", "conversation_summary",
+            "memory_summary",
+            "memory_epoch",
+            "messages",
+            "history_loaded_through",
+            "recent_messages",
+            "conversation_summary",
         ):
             cast("dict[str, Any]", state).pop(field, None)
-        state["messages"] = [HumanMessage(
-            id=f"{state['turn_id']}:user", content=message.strip(),
-            additional_kwargs={"turn_id": state["turn_id"]},
-        )]
+        state["messages"] = [
+            HumanMessage(
+                id=f"{state['turn_id']}:user",
+                content=message.strip(),
+                additional_kwargs={"turn_id": state["turn_id"]},
+            )
+        ]
         state["response_created_at"] = 0
         if self.history and persist:
+            user_history_msg = ConversationMessage(
+                id=f"{state['turn_id']}:user", role="user", content=message
+            )
             await asyncio.to_thread(
                 self.history.append,
                 user_id,
                 thread_id,
-                ConversationMessage(id=f"{state['turn_id']}:user", role="user", content=message),
+                user_history_msg,
             )
+            if self.memory_indexer is not None:
+                self.memory_indexer.schedule_index_messages(user_id, thread_id, [user_history_msg])
         if previous:
+            state["active_draft_ref"] = previous.get("active_draft_ref")
+            state["diet_query_refs"] = previous.get("diet_query_refs", [])
             state["slots"] = dict(previous.get("slots", {}))
             response = previous.get("final_response") or {}
             state["discussed_meals"] = [
-                {"name": item["name"], "meal_id": item["meal_id"],
-                 "reason": str(item.get("reason", ""))[:300]}
+                {
+                    "name": item["name"],
+                    "meal_id": item["meal_id"],
+                    "reason": str(item.get("reason", ""))[:300],
+                }
                 for item in response.get("recommendations", [])
             ] or list(previous.get("discussed_meals", []))
             for result in reversed(previous.get("tool_results", [])):
                 if (
                     result.get("tool_name") in {"get_recipe", "get_nutrition"}
                     and result.get("status") == "success"
-                    and previous.get("intent") in {
-                        Intent.RECIPE_QUERY.value, Intent.NUTRITION_QUERY.value,
+                    and previous.get("intent")
+                    in {
+                        Intent.RECIPE_QUERY.value,
+                        Intent.NUTRITION_QUERY.value,
                     }
                 ):
                     data = result.get("data") or {}
-                    state["discussed_meals"] = [
-                        {"name": data["name"], "meal_id": data["meal_id"]}
-                    ]
+                    state["discussed_meals"] = [{"name": data["name"], "meal_id": data["meal_id"]}]
                     break
             # Historical evidence explains displayed dishes; it never becomes a new search.
             carried_evidence = (
                 previous.get("conversation_evidence", [])
-                if previous.get("intent") in {
-                    Intent.FOOD_QUESTION.value, Intent.CONVERSATION.value,
-                } else []
+                if previous.get("intent")
+                in {
+                    Intent.FOOD_QUESTION.value,
+                    Intent.CONVERSATION.value,
+                }
+                else []
             )
             evidence = [
-                result for result in compact_tool_results([
-                    *carried_evidence, *previous.get("tool_results", []),
-                ])
-                if result.get("status") == "success" and result.get("tool_name") in {
-                    "search_meals", "get_recipe", "get_nutrition", "get_user_profile",
-                    "get_weather_context", "query_dietary_guidelines",
+                result
+                for result in compact_tool_results(
+                    [
+                        *carried_evidence,
+                        *previous.get("tool_results", []),
+                    ]
+                )
+                if result.get("status") == "success"
+                and result.get("tool_name")
+                in {
+                    "search_meals",
+                    "get_recipe",
+                    "get_nutrition",
+                    "get_user_profile",
+                    "get_weather_context",
+                    "query_dietary_guidelines",
                 }
             ]
             if evidence:
@@ -242,7 +346,8 @@ class ChatService:
                 for result in evidence:
                     if result.get("tool_name") == "search_meals":
                         result["data"]["hits"] = [
-                            meal for meal in result["data"]["hits"]
+                            meal
+                            for meal in result["data"]["hits"]
                             if (meal.get("meal_id") or meal.get("id")) in displayed
                         ]
                 state["conversation_evidence"] = evidence[-6:]
@@ -256,11 +361,42 @@ class ChatService:
                     bounded.insert(0, result)
                     size += result_size
             state["conversation_evidence"] = bounded
-            state["previous_candidate_ids"] = list(previous.get("candidate_ids", []))
+            state["previous_candidate_ids"] = (
+                sorted(
+                    {
+                        item["meal_id"]
+                        for option in options
+                        for item in option["items"]
+                        if item.get("meal_id") is not None
+                    }
+                )
+                if options else list(previous.get("candidate_ids", []))
+            )
             if previous.get("intent") == Intent.MEAL_PLAN.value and any(
                 term in message for term in ("换一批", "换菜", "换一下", "重新安排", "重新制定")
             ):
                 state["replacing_plan"] = True
+                old_ref = previous.get("pending_diet_preview_ref")
+                if old_ref and self.graph.diet_commit:
+                    from uuid import UUID
+
+                    from nutripilot.domain.diet_records import PlanChangeContent
+
+                    old_preview = await self.graph.diet_commit.diet.preview(
+                        user_id, UUID(old_ref["id"])
+                    )
+                    if isinstance(old_preview.content, PlanChangeContent):
+                        state["slots"]["start_date"] = (
+                            old_preview.content.after_plan.start_date.isoformat()
+                        )
+                        state["previous_candidate_ids"] = list(
+                            {
+                                item.food_ref.id
+                                for meal in old_preview.content.after_meals
+                                for item in meal.items
+                                if item.food_ref.kind == "recipe"
+                            }
+                        )
                 plan_calls = [
                     call
                     for call in previous.get("pending_tool_calls", [])
@@ -286,6 +422,9 @@ class ChatService:
                     )
             if previous.get("phase") == Phase.CLARIFY.value:
                 state["clarification_intent"] = previous.get("intent")
+                pending_recipe = previous.get("pending_recipe_clarification")
+                if isinstance(pending_recipe, dict) and pending_recipe:
+                    state["pending_recipe_clarification"] = pending_recipe
         return state, config
 
     async def confirm(
@@ -295,6 +434,8 @@ class ChatService:
         user_id: int,
         approved: bool,
         confirmation_id: str | None = None,
+        preview_version: int | None = None,
+        content_hash: str | None = None,
     ) -> AgentState:
         with self._claim(user_id, thread_id):
             return await self._confirm(
@@ -302,6 +443,8 @@ class ChatService:
                 user_id=user_id,
                 approved=approved,
                 confirmation_id=confirmation_id,
+                preview_version=preview_version,
+                content_hash=content_hash,
             )
 
     async def _confirm(
@@ -311,6 +454,8 @@ class ChatService:
         user_id: int,
         approved: bool,
         confirmation_id: str | None,
+        preview_version: int | None = None,
+        content_hash: str | None = None,
     ) -> AgentState:
         config = self._config(thread_id)
         previous = await self.graph.aget_state(config)
@@ -320,6 +465,14 @@ class ChatService:
             raise InvalidConfirmationStateError("The thread is not waiting for confirmation.")
         pending_calls = previous.get("pending_tool_calls", [])
         pending_ids = {str(call.get("call_id")) for call in pending_calls}
+        if previous.get("pending_diet_preview_ref"):
+            await self.validate_diet_confirmation(
+                previous,
+                confirmation_id=confirmation_id,
+                preview_version=preview_version,
+                content_hash=content_hash,
+            )
+            pending_ids.add(str(confirmation_id))
         if confirmation_id is not None and confirmation_id not in pending_ids:
             raise InvalidConfirmationStateError(
                 "The confirmation does not match the pending action."
@@ -354,6 +507,25 @@ class ChatService:
             raise
         await self._save_response(result, suffix="confirmation")
         return result
+
+    async def validate_diet_confirmation(
+        self,
+        state: AgentState,
+        *,
+        confirmation_id: str | None,
+        preview_version: int | None,
+        content_hash: str | None,
+    ) -> None:
+        from nutripilot.agent.nodes.diet import confirmation_id as diet_confirmation_id
+
+        ref = state.get("pending_diet_preview_ref")
+        if not ref or confirmation_id != diet_confirmation_id(ref) or not self.graph.diet_commit:
+            raise InvalidConfirmationStateError("饮食确认已失效，请重新读取预览。")
+        await self.graph.diet_commit.validate(
+            state,
+            preview_version=preview_version,
+            content_hash=content_hash,
+        )
 
     async def get_thread(self, *, thread_id: str, user_id: int) -> AgentState:
         state = await self.graph.aget_state(self._config(thread_id))
@@ -390,17 +562,23 @@ class ChatService:
             if state.get("requires_confirmation")
             else "本轮请求已结束。"
         )
+        assistant_msg = ConversationMessage(
+            id=f"{state['turn_id']}:{suffix}",
+            role="assistant",
+            content=str(content),
+            trace_id=state["trace_id"],
+            response=response,
+            created_at=datetime.fromtimestamp(state["response_created_at"], UTC)
+            if state.get("response_created_at")
+            else datetime.now(UTC),
+        )
         await asyncio.to_thread(
             self.history.append,
             state["user_id"],
             state["thread_id"],
-            ConversationMessage(
-                id=f"{state['turn_id']}:{suffix}",
-                role="assistant",
-                content=str(content),
-                trace_id=state["trace_id"],
-                response=response,
-                created_at=datetime.fromtimestamp(state["response_created_at"], UTC)
-                if state.get("response_created_at") else datetime.now(UTC),
-            ),
+            assistant_msg,
         )
+        if self.memory_indexer is not None:
+            self.memory_indexer.schedule_index_messages(
+                state["user_id"], state["thread_id"], [assistant_msg]
+            )

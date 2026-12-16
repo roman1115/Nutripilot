@@ -7,7 +7,15 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
+from nutripilot.domain.user_memory import (
+    MAX_ACTIVE_USER_MEMORIES,
+    MemoryCategory,
+    MemorySourceKind,
+    UserMemory,
+    validate_user_memory_content,
+)
 from nutripilot.retrieval.catalog import FoodCatalog, load_food_catalog
 from nutripilot.retrieval.models import DietaryGuideline, Meal
 from nutripilot.tools.errors import ToolRuntimeError
@@ -15,10 +23,12 @@ from nutripilot.tools.local.models import (
     CreateMealPlanArgs,
     FeedbackRecord,
     MealPlan,
+    ProfileSourceKind,
     RecordFeedbackArgs,
     UpdateUserProfileArgs,
     UserProfile,
     WeatherContext,
+    apply_profile_update,
 )
 
 
@@ -39,6 +49,7 @@ class InMemoryDataStore:
         self._profiles = {profile.user_id: profile for profile in profiles or []}
         self._plans: dict[str, MealPlan] = {}
         self._feedback: dict[str, FeedbackRecord] = {}
+        self._memories: dict[UUID, UserMemory] = {}
         self._write_keys: dict[tuple[str, int, str], str] = {}
         self._lock = asyncio.Lock()
 
@@ -66,14 +77,26 @@ class InMemoryDataStore:
                 self._profiles[user_id] = profile
             return profile.model_copy(deep=True)
 
-    async def update_user_profile(self, user_id: int, update: UpdateUserProfileArgs) -> UserProfile:
+    async def update_user_profile(
+        self,
+        user_id: int,
+        update: UpdateUserProfileArgs,
+        *,
+        source_kind: ProfileSourceKind = "ui_manual",
+        source_thread_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> UserProfile:
         async with self._lock:
             current = self._profiles.get(user_id, UserProfile(user_id=user_id))
-            patch = update.to_patch()
-            patch["updated_at"] = datetime.now(UTC)
-            updated = current.model_copy(update=patch)
-            self._profiles[user_id] = UserProfile.model_validate(updated)
-            return self._profiles[user_id].model_copy(deep=True)
+            updated, _ = apply_profile_update(
+                current,
+                update,
+                source_kind=source_kind,
+                source_thread_id=source_thread_id,
+                source_message_id=source_message_id,
+            )
+            self._profiles[user_id] = updated
+            return updated.model_copy(deep=True)
 
     async def create_meal_plan(
         self, user_id: int, request: CreateMealPlanArgs, idempotency_key: str
@@ -146,10 +169,236 @@ class InMemoryDataStore:
 
     async def list_feedback(self, user_id: int) -> list[FeedbackRecord]:
         return [
-            feedback.model_copy(deep=True)
+            feedback.model_copy(
+                update={
+                    "meal_name": self._meals[feedback.meal_id].name
+                    if feedback.meal_id in self._meals
+                    else feedback.meal_name
+                },
+                deep=True,
+            )
             for feedback in self._feedback.values()
             if feedback.user_id == user_id
         ]
+
+    async def revoke_feedback(
+        self, user_id: int, feedback_id: str, *, reason: str | None = None
+    ) -> FeedbackRecord:
+        async with self._lock:
+            record = self._feedback.get(feedback_id)
+            if record is None or record.user_id != user_id:
+                raise ToolRuntimeError("FEEDBACK_NOT_FOUND", "未找到对应的菜品反馈记录。")
+            if record.revoked_at is None:
+                record = record.model_copy(
+                    update={"revoked_at": datetime.now(UTC), "revoked_reason": reason}
+                )
+                self._feedback[feedback_id] = record
+            return record.model_copy(
+                update={
+                    "meal_name": self._meals[record.meal_id].name
+                    if record.meal_id in self._meals
+                    else record.meal_name
+                },
+                deep=True,
+            )
+
+    async def list_user_memories(
+        self,
+        user_id: int,
+        *,
+        category: MemoryCategory | None = None,
+        include_superseded: bool = False,
+        include_deleted: bool = False,
+        query: str | None = None,
+    ) -> list[UserMemory]:
+        needle = query.strip().casefold() if query else ""
+        allowed_status = {"active"}
+        if include_superseded:
+            allowed_status.add("superseded")
+        if include_deleted:
+            allowed_status.add("deleted")
+        items = [
+            item.model_copy(deep=True)
+            for item in self._memories.values()
+            if item.user_id == user_id
+            and item.status in allowed_status
+            and (category is None or item.category == category)
+            and (not needle or needle in item.content.casefold())
+        ]
+        items.sort(key=lambda item: item.updated_at, reverse=True)
+        return items
+
+    async def get_user_memory(self, user_id: int, memory_id: UUID) -> UserMemory | None:
+        item = self._memories.get(memory_id)
+        if item is None or item.user_id != user_id:
+            return None
+        return item.model_copy(deep=True)
+
+    async def create_user_memory(
+        self,
+        user_id: int,
+        *,
+        category: MemoryCategory,
+        content: str,
+        source_kind: MemorySourceKind = "ui_manual",
+        source_thread_id: str | None = None,
+        source_message_id: str | None = None,
+        supersedes_id: UUID | None = None,
+    ) -> UserMemory:
+        cleaned = validate_user_memory_content(content, category)
+        async with self._lock:
+            now = datetime.now(UTC)
+            replacing_active = False
+            if supersedes_id is not None:
+                target = self._memories.get(supersedes_id)
+                if target is None or target.user_id != user_id or target.status == "deleted":
+                    raise ToolRuntimeError("MEMORY_NOT_FOUND", "未找到要替代的长期记忆。")
+                replacing_active = target.status == "active"
+                if target.status == "active":
+                    self._memories[supersedes_id] = target.model_copy(
+                        update={
+                            "status": "superseded",
+                            "version": target.version + 1,
+                            "updated_at": now,
+                        }
+                    )
+            active_count = sum(
+                1
+                for item in self._memories.values()
+                if item.user_id == user_id and item.status == "active"
+            )
+            if not replacing_active and active_count >= MAX_ACTIVE_USER_MEMORIES:
+                raise ToolRuntimeError(
+                    "MEMORY_LIMIT_EXCEEDED",
+                    f"长期记忆已达 {MAX_ACTIVE_USER_MEMORIES} 条上限，请先清理或替代已有条目。",
+                )
+            memory = UserMemory(
+                id=uuid4(),
+                user_id=user_id,
+                category=category,
+                content=cleaned,
+                status="active",
+                supersedes_id=supersedes_id,
+                source_kind=source_kind,
+                source_thread_id=source_thread_id,
+                source_message_id=source_message_id,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            self._memories[memory.id] = memory
+            return memory.model_copy(deep=True)
+
+    async def update_user_memory(
+        self,
+        user_id: int,
+        memory_id: UUID,
+        *,
+        category: MemoryCategory | None = None,
+        content: str | None = None,
+        expected_version: int | None = None,
+    ) -> UserMemory:
+        async with self._lock:
+            current = self._memories.get(memory_id)
+            if current is None or current.user_id != user_id or current.status == "deleted":
+                raise ToolRuntimeError("MEMORY_NOT_FOUND", "未找到对应的长期记忆。")
+            if expected_version is not None and current.version != expected_version:
+                raise ToolRuntimeError(
+                    "MEMORY_VERSION_CONFLICT",
+                    "该长期记忆已被修改，请刷新后重试。",
+                    details={
+                        "expected_version": expected_version,
+                        "current_version": current.version,
+                    },
+                )
+            new_category = category or current.category
+            new_content = validate_user_memory_content(
+                content if content is not None else current.content, new_category
+            )
+            updated = current.model_copy(
+                update={
+                    "category": new_category,
+                    "content": new_content,
+                    "version": current.version + 1,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            self._memories[memory_id] = updated
+            return updated.model_copy(deep=True)
+
+    async def delete_user_memory(
+        self,
+        user_id: int,
+        memory_id: UUID,
+        *,
+        expected_version: int | None = None,
+    ) -> UserMemory:
+        async with self._lock:
+            current = self._memories.get(memory_id)
+            if current is None or current.user_id != user_id:
+                raise ToolRuntimeError("MEMORY_NOT_FOUND", "未找到对应的长期记忆。")
+            if expected_version is not None and current.version != expected_version:
+                raise ToolRuntimeError(
+                    "MEMORY_VERSION_CONFLICT",
+                    "该长期记忆已被修改，请刷新后重试。",
+                    details={
+                        "expected_version": expected_version,
+                        "current_version": current.version,
+                    },
+                )
+            if current.status == "deleted":
+                return current.model_copy(deep=True)
+            now = datetime.now(UTC)
+            deleted = current.model_copy(
+                update={
+                    "status": "deleted",
+                    "deleted_at": now,
+                    "version": current.version + 1,
+                    "updated_at": now,
+                }
+            )
+            self._memories[memory_id] = deleted
+            return deleted.model_copy(deep=True)
+
+    async def restore_user_memory(self, user_id: int, memory_id: UUID) -> UserMemory:
+        async with self._lock:
+            current = self._memories.get(memory_id)
+            if current is None or current.user_id != user_id:
+                raise ToolRuntimeError("MEMORY_NOT_FOUND", "未找到对应的长期记忆。")
+            if current.status == "active":
+                return current.model_copy(deep=True)
+            if current.status != "deleted":
+                raise ToolRuntimeError("MEMORY_NOT_FOUND", "仅支持恢复已删除的长期记忆。")
+            active_count = sum(
+                1
+                for item in self._memories.values()
+                if item.user_id == user_id and item.status == "active"
+            )
+            if active_count >= MAX_ACTIVE_USER_MEMORIES:
+                raise ToolRuntimeError(
+                    "MEMORY_LIMIT_EXCEEDED",
+                    f"长期记忆已达 {MAX_ACTIVE_USER_MEMORIES} 条上限，请先清理后再恢复。",
+                )
+            restored = current.model_copy(
+                update={
+                    "status": "active",
+                    "deleted_at": None,
+                    "version": current.version + 1,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            self._memories[memory_id] = restored
+            return restored.model_copy(deep=True)
+
+    async def purge_user_memories(self, user_id: int, memory_ids: list[UUID]) -> list[UUID]:
+        async with self._lock:
+            purged: list[UUID] = []
+            for memory_id in memory_ids:
+                item = self._memories.get(memory_id)
+                if item is not None and item.user_id == user_id:
+                    del self._memories[memory_id]
+                    purged.append(memory_id)
+            return purged
 
 
 class InMemoryTTLStore:

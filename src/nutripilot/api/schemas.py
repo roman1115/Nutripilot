@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from nutripilot.agent.planning import candidate_meals_from_results
 from nutripilot.agent.state import AgentState
 from nutripilot.domain.models import FinalResponse
 from nutripilot.evaluation.models import EvalCase, EvalReport
-from nutripilot.tools.local.models import UpdateUserProfileArgs
+from nutripilot.tools.local.models import ProfileOperation, UpdateUserProfileArgs
 
 
 class ChatRequest(BaseModel):
@@ -29,6 +29,8 @@ class RunConfirmationRequest(BaseModel):
     approved: bool
     confirmation_id: str = Field(min_length=1, max_length=200)
     request_id: str = Field(min_length=1, max_length=100)
+    preview_version: int | None = Field(default=None, ge=1)
+    content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ConfirmationRequest(BaseModel):
@@ -36,6 +38,8 @@ class ConfirmationRequest(BaseModel):
     approved: bool
     confirmation_id: str | None = None
     idempotency_key: str | None = None
+    preview_version: int | None = Field(default=None, ge=1)
+    content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class PendingAction(BaseModel):
@@ -67,6 +71,22 @@ class ChatResponse(BaseModel):
         raw = state.get("final_response")
         pending_calls = state.get("pending_tool_calls", [])
         pending_action = None
+        diet_ref = state.get("pending_diet_preview_ref")
+        if state.get("requires_confirmation") and diet_ref:
+            from nutripilot.agent.nodes.diet import confirmation_id
+
+            pending_action = PendingAction(
+                id=confirmation_id(diet_ref),
+                title="确认饮食变更",
+                description="请核对当前预览，确认后才保存正式数据。",
+                operation="diet_preview",
+                idempotency_key=confirmation_id(diet_ref),
+                payload={
+                    "preview_id": diet_ref["id"],
+                    "preview_version": diet_ref["version"],
+                    "content_hash": diet_ref["hash"],
+                },
+            )
         if state.get("requires_confirmation") and pending_calls:
             call = pending_calls[0]
             call_id = str(call.get("call_id", ""))
@@ -92,14 +112,24 @@ class ChatResponse(BaseModel):
                             "meal_role": meal.get("meal_role"),
                         }
                     )
+            if operation == "create_meal_plan":
+                title = "确认菜品安排"
+                description = (
+                    "请核对日期、餐次与菜品，确认后保存。营养为整道菜估算，不代表个人摄入。"
+                )
+            elif operation == "update_user_profile":
+                title = "确认更新饮食偏好"
+                description = "请核对即将新增、移除或清空的偏好字段，确认后才保存到个人档案。"
+            elif operation == "manage_user_memory":
+                title = "确认长期记忆变更"
+                description = "请核对要记录或更新的长期偏好习惯，确认后才保存到长期记忆。"
+            else:
+                title = "确认数据写入"
+                description = "请核对以下内容，确认后保存。"
             pending_action = PendingAction(
                 id=call_id,
-                title="确认菜品安排" if operation == "create_meal_plan" else "确认数据写入",
-                description=(
-                    "请核对日期、餐次与菜品，确认后保存。营养为整道菜估算，不代表个人摄入。"
-                    if operation == "create_meal_plan"
-                    else "请核对以下内容，确认后保存。"
-                ),
+                title=title,
+                description=description,
                 operation=operation,
                 payload=arguments,
                 idempotency_key=call_id,
@@ -141,17 +171,38 @@ class ProfileUpdateRequest(BaseModel):
     daily_calorie_target: float | None = Field(default=None, gt=0)
     daily_protein_target_g: float | None = Field(default=None, ge=0, le=1_000)
     location: str | None = None
+    operations: list[ProfileOperation] | None = Field(default=None, min_length=1, max_length=20)
+    expected_version: int | None = Field(default=None, ge=1)
 
     def to_domain(self) -> UpdateUserProfileArgs:
-        return UpdateUserProfileArgs(
-            display_name=self.display_name,
-            preferences=self.tastes,
-            cuisines=self.cuisines,
-            dislikes=self.avoidances,
-            allergens=self.allergens,
-            health_goals=self.goals,
-            dietary_tags=self.dietary_restrictions,
-            daily_calorie_target=self.daily_calorie_target,
-            daily_protein_target_g=self.daily_protein_target_g,
-            location=self.location,
+        mapping = {
+            "tastes": "preferences",
+            "avoidances": "dislikes",
+            "goals": "health_goals",
+            "dietary_restrictions": "dietary_tags",
+        }
+        return UpdateUserProfileArgs.model_validate(
+            {
+                mapping.get(field, field): value
+                for field, value in self.model_dump(exclude_unset=True).items()
+            }
         )
+
+
+class ThreadMemoryForgetRequest(BaseModel):
+    turn_ids: list[str] = Field(default_factory=list, max_length=50)
+    message_ids: list[str] = Field(default_factory=list, max_length=100)
+    reset_summary: bool = False
+    reason: str | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def require_target(self) -> ThreadMemoryForgetRequest:
+        if not self.turn_ids and not self.message_ids and not self.reset_summary:
+            raise ValueError("请至少指定要遗忘的轮次、消息，或选择重置摘要。")
+        return self
+
+
+class ThreadMemoryPurgeTurnsRequest(BaseModel):
+    turn_ids: list[str] = Field(min_length=1, max_length=50)
+    reason: str | None = Field(default=None, max_length=200)
+

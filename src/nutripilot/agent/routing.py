@@ -1,5 +1,6 @@
 """Pure routing policies owned by the deterministic Supervisor."""
 
+from nutripilot.agent.personal_meals import recommendation_save_match
 from nutripilot.agent.state import AgentState
 from nutripilot.domain.enums import Intent, Phase
 
@@ -16,10 +17,18 @@ def route_entry(state: AgentState) -> str:
 
 
 def route_after_risk(state: AgentState) -> str:
-    return "blocked" if state.get("blocked") else "intent"
+    if state.get("blocked"):
+        return "blocked"
+    if state.get("previous_personal_options") and recommendation_save_match(
+        state["user_message"]
+    ):
+        return "explicit_intent"
+    return "intent"
 
 
 def route_after_intent(state: AgentState) -> str:
+    if state.get("intent") == Intent.DIET_MANAGEMENT.value:
+        return "diet_tools"
     if state.get("intent") in {Intent.HEALTH_RISK.value, Intent.OTHER.value}:
         return "scope"
     if state.get("missing_slots"):
@@ -55,11 +64,19 @@ def route_after_tool(
             return "tool_failure"
         if (
             (
-                results[-1].get("tool_name") in {"create_meal_plan", "get_recipe"}
+                results[-1].get("tool_name") in {
+                    "create_meal_plan",
+                    "get_recipe",
+                    "get_personal_recipe",
+                }
                 or (
-                    results[-1].get("tool_name") == "search_meals"
+                    results[-1].get("tool_name") in {"search_meals", "search_personal_recipes"}
                     and state.get("intent")
                     in {Intent.MEAL_RECOMMENDATION.value, Intent.MEAL_ADJUSTMENT.value}
+                    and any(
+                        item.get("tool_name") == "search_meals" and item.get("status") == "success"
+                        for item in results
+                    )
                 )
             )
             and results[-1].get("status") == "success"
@@ -82,5 +99,7 @@ def route_after_tool(
 
 def route_after_confirmation(state: AgentState) -> str:
     if state.get("confirmation_decision") is True:
+        if state.get("pending_diet_preview_ref"):
+            return "diet_commit"
         return "tool"
     return "end"

@@ -12,18 +12,30 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from nutripilot.application.chat_service import ThreadBusyError, ThreadNotFoundError
-from nutripilot.application.history import ConversationMessage, ConversationSummary, HistoryMatch
+from nutripilot.application.history import (
+    ConversationMessage,
+    ConversationSummary,
+    HistoryMatch,
+    HistorySearchQuery,
+    IndexedChatMessage,
+    ThreadMemoryMeta,
+    extract_message_meal_names,
+    is_message_indexable,
+    score_structured_message,
+)
 from nutripilot.domain.execution import ExecutionOwnershipLost
+from nutripilot.infrastructure.memory_schema import CHAT_MEMORY_PG_SCHEMA
 
 ACTIVE = ("queued", "running", "cancelling")
 TERMINAL = ("completed", "awaiting_confirmation", "failed", "cancelled")
@@ -75,7 +87,9 @@ class QueueFullError(RuntimeError):
 
 def _json(value: Any) -> str:
     return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"),
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
         default=lambda item: (
             item.model_dump(mode="json") if isinstance(item, BaseModel) else str(item)
         ),
@@ -88,6 +102,7 @@ class ChatTaskStore:
         self.queue = queue
         self.postgres = engine.dialect.name == "postgresql"
         self._mutex = threading.Lock()
+        self.background_jobs_enabled = False
 
     @classmethod
     def create(cls, database_url: str | None = None, queue: str = "default") -> ChatTaskStore:
@@ -113,8 +128,69 @@ class ChatTaskStore:
 
     def initialize(self) -> None:
         with self.transaction() as connection:
+            if self.postgres:
+                connection.execute(text("SELECT pg_advisory_xact_lock(1878765102)"))
             for statement in SCHEMA:
                 connection.execute(text(statement))
+            if self.postgres:
+                for statement in CHAT_MEMORY_PG_SCHEMA:
+                    connection.execute(text(statement))
+            else:
+                thread_cols = {
+                    row[1]
+                    for row in connection.execute(text("PRAGMA table_info(chat_threads)")).all()
+                }
+                if "memory_epoch" not in thread_cols:
+                    connection.execute(
+                        text(
+                            "ALTER TABLE chat_threads "
+                            "ADD COLUMN memory_epoch BIGINT NOT NULL DEFAULT 1"
+                        )
+                    )
+                if "rebuild_required" not in thread_cols:
+                    connection.execute(
+                        text(
+                            "ALTER TABLE chat_threads "
+                            "ADD COLUMN rebuild_required BOOLEAN NOT NULL DEFAULT FALSE"
+                        )
+                    )
+                msg_cols = {
+                    row[1]
+                    for row in connection.execute(text("PRAGMA table_info(chat_messages)")).all()
+                }
+                if "created_at_ts" not in msg_cols:
+                    connection.execute(
+                        text("ALTER TABLE chat_messages ADD COLUMN created_at_ts DOUBLE PRECISION")
+                    )
+                if "meal_names" not in msg_cols:
+                    connection.execute(
+                        text("ALTER TABLE chat_messages ADD COLUMN meal_names TEXT")
+                    )
+                connection.execute(
+                    text(
+                        """CREATE TABLE IF NOT EXISTS chat_forgotten_messages (
+                            thread_id TEXT NOT NULL
+                                REFERENCES chat_threads(thread_id) ON DELETE CASCADE,
+                            message_id TEXT NOT NULL,
+                            turn_id TEXT NOT NULL,
+                            forgotten_at DOUBLE PRECISION NOT NULL,
+                            reason TEXT,
+                            PRIMARY KEY (thread_id, message_id)
+                        )"""
+                    )
+                )
+                connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS chat_forgotten_messages_turn "
+                        "ON chat_forgotten_messages(thread_id, turn_id)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS chat_messages_thread_created "
+                        "ON chat_messages(thread_id, created_at_ts DESC)"
+                    )
+                )
 
     def _schedule_lock(self, connection: Connection) -> None:
         if self.postgres:
@@ -217,7 +293,8 @@ class ChatTaskStore:
             text(
                 "SELECT user_id FROM chat_threads WHERE thread_id=:id "
                 "AND NOT EXISTS (SELECT 1 FROM chat_thread_trash WHERE thread_id=:id)"
-            ), {"id": thread_id}
+            ),
+            {"id": thread_id},
         ).scalar()
         if owner is None or owner != user_id:
             raise ThreadNotFoundError(thread_id)
@@ -234,9 +311,12 @@ class ChatTaskStore:
             ),
             {"id": thread_id, "user": user_id, "title": message.content[:80], "now": now},
         ).scalar()
-        if inserted_thread and connection.execute(
-            text("SELECT 1 FROM chat_history_imports WHERE thread_id=:id"), {"id": thread_id}
-        ).first():
+        if (
+            inserted_thread
+            and connection.execute(
+                text("SELECT 1 FROM chat_history_imports WHERE thread_id=:id"), {"id": thread_id}
+            ).first()
+        ):
             raise ThreadNotFoundError(thread_id)
         if self.postgres:
             connection.execute(
@@ -245,7 +325,8 @@ class ChatTaskStore:
             )
         self._owner(connection, user_id, thread_id)
         existing = connection.execute(
-            text("SELECT thread_id,payload FROM chat_messages WHERE id=:id"), {"id": message.id},
+            text("SELECT thread_id,payload FROM chat_messages WHERE id=:id"),
+            {"id": message.id},
         ).first()
         if existing is not None:
             if existing[0] != thread_id or ConversationMessage.model_validate_json(
@@ -257,14 +338,21 @@ class ChatTaskStore:
             text("SELECT COALESCE(MAX(position),0)+1 FROM chat_messages WHERE thread_id=:id"),
             {"id": thread_id},
         ).scalar_one()
+        meal_names = extract_message_meal_names(message.response)
         connection.execute(
-            text("INSERT INTO chat_messages VALUES (:id,:thread,:position,:payload,:content)"),
+            text(
+                "INSERT INTO chat_messages"
+                "(id,thread_id,position,payload,content,created_at_ts,meal_names) "
+                "VALUES (:id,:thread,:position,:payload,:content,:created_at_ts,:meal_names)"
+            ),
             {
                 "id": message.id,
                 "thread": thread_id,
                 "position": position,
                 "payload": message.model_dump_json(),
                 "content": message.content,
+                "created_at_ts": now,
+                "meal_names": json.dumps(meal_names, ensure_ascii=False) if meal_names else None,
             },
         )
         connection.execute(
@@ -281,8 +369,7 @@ class ChatTaskStore:
     ) -> list[ConversationSummary]:
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         visibility = (
-            "t.deleted_at > :cutoff AND t.purging=FALSE"
-            if trashed else "t.thread_id IS NULL"
+            "t.deleted_at > :cutoff AND t.purging=FALSE" if trashed else "t.thread_id IS NULL"
         )
         ordering = "t.deleted_at" if trashed else "c.updated_at"
         with self.transaction() as connection:
@@ -328,12 +415,13 @@ class ChatTaskStore:
                         run_status=status,
                         deleted_at=(
                             datetime.fromtimestamp(row["deleted_at"], UTC)
-                            if row["deleted_at"] is not None else None
+                            if row["deleted_at"] is not None
+                            else None
                         ),
                         expires_at=(
-                            datetime.fromtimestamp(
-                                row["deleted_at"] + TRASH_RETENTION_SECONDS, UTC
-                            ) if row["deleted_at"] is not None else None
+                            datetime.fromtimestamp(row["deleted_at"] + TRASH_RETENTION_SECONDS, UTC)
+                            if row["deleted_at"] is not None
+                            else None
                         ),
                     )
                 )
@@ -344,20 +432,16 @@ class ChatTaskStore:
     ) -> list[ConversationMessage]:
         with self.transaction() as connection:
             self._owner(connection, user_id, thread_id)
-            rows = (
-                connection.execute(
-                    text(
-                        "SELECT payload,position FROM chat_messages WHERE thread_id=:id "
-                        "ORDER BY position LIMIT :limit OFFSET :offset"
-                    ),
-                    {"id": thread_id, "limit": limit, "offset": offset},
-                )
-                .all()
-            )
+            rows = connection.execute(
+                text(
+                    "SELECT payload,position FROM chat_messages WHERE thread_id=:id "
+                    "ORDER BY position LIMIT :limit OFFSET :offset"
+                ),
+                {"id": thread_id, "limit": limit, "offset": offset},
+            ).all()
         return [
-            ConversationMessage.model_validate_json(row[0]).model_copy(
-                update={"position": row[1]}
-            ) for row in rows
+            ConversationMessage.model_validate_json(row[0]).model_copy(update={"position": row[1]})
+            for row in rows
         ]
 
     def after_position(
@@ -367,15 +451,42 @@ class ChatTaskStore:
             self._owner(connection, user_id, thread_id)
             rows = connection.execute(
                 text(
-                    "SELECT payload,position FROM chat_messages "
-                    "WHERE thread_id=:id AND position>:after ORDER BY position LIMIT :limit"
+                    "SELECT m.payload,m.position FROM chat_messages m "
+                    "WHERE m.thread_id=:id AND m.position>:after "
+                    "AND NOT EXISTS (SELECT 1 FROM chat_forgotten_messages f "
+                    "WHERE f.thread_id=m.thread_id AND f.message_id=m.id) "
+                    "ORDER BY m.position LIMIT :limit"
                 ),
                 {"id": thread_id, "after": after, "limit": limit},
             ).all()
         return [
-            ConversationMessage.model_validate_json(row[0]).model_copy(
-                update={"position": row[1]}
-            ) for row in rows
+            ConversationMessage.model_validate_json(row[0]).model_copy(update={"position": row[1]})
+            for row in rows
+        ]
+
+    def turn_messages(
+        self, user_id: int, thread_id: str, turn_id: str
+    ) -> list[ConversationMessage]:
+        with self.transaction() as connection:
+            self._owner(connection, user_id, thread_id)
+            rows = connection.execute(
+                text(
+                    "SELECT m.payload,m.position FROM chat_messages m "
+                    "WHERE m.thread_id=:id AND (m.id=:turn OR substr(m.id,1,:length)=:prefix) "
+                    "AND NOT EXISTS (SELECT 1 FROM chat_forgotten_messages f "
+                    "WHERE f.thread_id=m.thread_id AND f.message_id=m.id) "
+                    "ORDER BY m.position"
+                ),
+                {
+                    "id": thread_id, "turn": turn_id,
+                    "length": len(turn_id) + 1, "prefix": turn_id + ":",
+                },
+            ).all()
+        return [
+            item.model_copy(update={"position": row[1]})
+            for row in rows
+            if (item := ConversationMessage.model_validate_json(row[0])).id.rsplit(":", 1)[0]
+            == turn_id
         ]
 
     def search_messages(
@@ -393,6 +504,8 @@ class ChatTaskStore:
                     "JOIN chat_threads t ON t.thread_id=m.thread_id WHERE t.user_id=:user "
                     "AND NOT EXISTS (SELECT 1 FROM chat_thread_trash x "
                     "WHERE x.thread_id=t.thread_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM chat_forgotten_messages f "
+                    "WHERE f.thread_id=m.thread_id AND f.message_id=m.id) "
                     + ("AND t.thread_id=:thread " if thread_id is not None else "")
                     + "AND m.content LIKE :query ESCAPE '\\' "
                     "ORDER BY t.updated_at DESC,m.position DESC LIMIT :limit"
@@ -400,18 +513,20 @@ class ChatTaskStore:
                 {"user": user_id, "thread": thread_id, "query": f"%{escaped}%", "limit": limit},
             ).all()
         return [
-            HistoryMatch(thread_id=row[0], message=ConversationMessage.model_validate_json(
-                row[1],
-            ).model_copy(update={"position": row[2]})) for row in rows
+            HistoryMatch(
+                thread_id=row[0],
+                message=ConversationMessage.model_validate_json(
+                    row[1],
+                ).model_copy(update={"position": row[2]}),
+            )
+            for row in rows
         ]
 
     def delete_thread(self, user_id: int, thread_id: str) -> None:
         with self.transaction() as connection:
             suffix = " FOR UPDATE" if self.postgres else ""
             thread = connection.execute(
-                text(
-                    "SELECT user_id FROM chat_threads WHERE thread_id=:id" + suffix
-                ),
+                text("SELECT user_id FROM chat_threads WHERE thread_id=:id" + suffix),
                 {"id": thread_id},
             ).scalar()
             if thread is None or thread != user_id:
@@ -436,33 +551,46 @@ class ChatTaskStore:
     def restore_thread(self, user_id: int, thread_id: str) -> None:
         with self.transaction() as connection:
             suffix = " FOR UPDATE OF c,t" if self.postgres else ""
-            row = connection.execute(
-                text(
-                    "SELECT t.deleted_at,t.purging FROM chat_threads c "
-                    "JOIN chat_thread_trash t ON t.thread_id=c.thread_id "
-                    "WHERE c.thread_id=:id AND c.user_id=:user" + suffix
-                ),
-                {"id": thread_id, "user": user_id},
-            ).mappings().first()
+            row = (
+                connection.execute(
+                    text(
+                        "SELECT t.deleted_at,t.purging FROM chat_threads c "
+                        "JOIN chat_thread_trash t ON t.thread_id=c.thread_id "
+                        "WHERE c.thread_id=:id AND c.user_id=:user" + suffix
+                    ),
+                    {"id": thread_id, "user": user_id},
+                )
+                .mappings()
+                .first()
+            )
             if (
-                row is None or row["purging"]
+                row is None
+                or row["purging"]
                 or row["deleted_at"] <= time.time() - TRASH_RETENTION_SECONDS
             ):
                 raise ThreadNotFoundError(thread_id)
             connection.execute(
                 text("DELETE FROM chat_thread_trash WHERE thread_id=:id"), {"id": thread_id}
             )
+            connection.execute(
+                text("UPDATE chat_threads SET rebuild_required=TRUE WHERE thread_id=:id"),
+                {"id": thread_id},
+            )
 
     def claim_expired_threads(self, limit: int = 100) -> list[str]:
         with self.transaction() as connection:
             suffix = " FOR UPDATE SKIP LOCKED" if self.postgres else ""
-            rows = connection.execute(
-                text(
-                    "SELECT thread_id FROM chat_thread_trash WHERE deleted_at<=:cutoff "
-                    "ORDER BY deleted_at,thread_id LIMIT :limit" + suffix
-                ),
-                {"cutoff": time.time() - TRASH_RETENTION_SECONDS, "limit": limit},
-            ).scalars().all()
+            rows = (
+                connection.execute(
+                    text(
+                        "SELECT thread_id FROM chat_thread_trash WHERE deleted_at<=:cutoff "
+                        "ORDER BY deleted_at,thread_id LIMIT :limit" + suffix
+                    ),
+                    {"cutoff": time.time() - TRASH_RETENTION_SECONDS, "limit": limit},
+                )
+                .scalars()
+                .all()
+            )
             for thread_id in rows:
                 connection.execute(
                     text("UPDATE chat_thread_trash SET purging=TRUE WHERE thread_id=:id"),
@@ -500,10 +628,17 @@ class ChatTaskStore:
             )
             connection.execute(text("DELETE FROM chat_runs WHERE thread_id=:id"), {"id": thread_id})
             connection.execute(
+                text("DELETE FROM chat_forgotten_messages WHERE thread_id=:id"), {"id": thread_id}
+            )
+            connection.execute(
                 text("DELETE FROM chat_messages WHERE thread_id=:id"), {"id": thread_id}
             )
             connection.execute(
                 text("DELETE FROM chat_thread_trash WHERE thread_id=:id"), {"id": thread_id}
+            )
+            connection.execute(
+                text("UPDATE chat_threads SET rebuild_required=TRUE WHERE thread_id=:id"),
+                {"id": thread_id},
             )
             connection.execute(
                 text("DELETE FROM chat_threads WHERE thread_id=:id"), {"id": thread_id}
@@ -545,6 +680,15 @@ class ChatTaskStore:
                     ),
                     {"queue": self.queue, "user": user_id},
                 ).scalar_one()
+                if self.background_jobs_enabled:
+                    count += connection.execute(
+                        text(
+                            "SELECT COUNT(*) FROM background_jobs "
+                            "WHERE queue=:queue AND user_id=:user "
+                            "AND state IN ('queued','running')"
+                        ),
+                        {"queue": self.queue, "user": user_id},
+                    ).scalar_one()
                 if count >= max_queued:
                     raise QueueFullError("待处理任务已达上限，请等待完成或停止部分任务。")
                 owner = connection.execute(
@@ -751,6 +895,17 @@ class ChatTaskStore:
                 {"queue": self.queue},
             ).all()
             running = [row[1] for row in active_rows if row[2] == "running" or row[0] in excluded]
+            if self.background_jobs_enabled:
+                running.extend(
+                    connection.execute(
+                        text(
+                            "SELECT user_id FROM background_jobs "
+                            "WHERE queue=:queue AND state='running' "
+                            "AND kind IN ('parse_text','parse_image')"
+                        ),
+                        {"queue": self.queue},
+                    ).scalars()
+                )
             if len(running) >= concurrency:
                 return None
             rows = (
@@ -774,6 +929,31 @@ class ChatTaskStore:
             )
             if row is None:
                 return None
+            if self.background_jobs_enabled:
+                from nutripilot.infrastructure.background_jobs import jobs
+
+                active_jobs = list(
+                    connection.execute(
+                        select(jobs.c.user_id).where(
+                            jobs.c.queue == self.queue,
+                            jobs.c.state == "running",
+                            jobs.c.kind.in_(("parse_text", "parse_image")),
+                        )
+                    ).scalars()
+                )
+                older = connection.execute(
+                    select(jobs.c.user_id).where(
+                        jobs.c.queue == self.queue,
+                        jobs.c.state == "queued",
+                            jobs.c.kind.in_(("parse_text", "parse_image")),
+                        jobs.c.created_at < datetime.fromtimestamp(row["created_at"], UTC),
+                        jobs.c.available_at <= datetime.now(UTC),
+                    )
+                ).scalars()
+                if any(
+                    owner not in active_jobs and running.count(owner) < per_user for owner in older
+                ):
+                    return None
             cancelled = row["status"] == "cancelling"
             now = time.time()
             row.update(
@@ -861,12 +1041,21 @@ class ChatTaskStore:
         message: ConversationMessage,
         error: str | None = None,
         state: dict[str, Any] | None = None,
+        expected_memory_epoch: int | None = None,
     ) -> None:
         with self.transaction() as connection:
             self._check(connection, run_id, version, exclusive=True)
             row = connection.execute(
                 text("SELECT user_id,thread_id FROM chat_runs WHERE id=:id"), {"id": run_id}
             ).one()
+            if expected_memory_epoch is not None:
+                suffix = " FOR SHARE" if self.postgres else ""
+                current_epoch = connection.execute(
+                    text("SELECT memory_epoch FROM chat_threads WHERE thread_id=:id" + suffix),
+                    {"id": row[1]},
+                ).scalar()
+                if current_epoch is not None and int(current_epoch) != int(expected_memory_epoch):
+                    raise ExecutionOwnershipLost("Memory epoch changed during execution.")
             self._append(connection, row[0], row[1], message)
             connection.execute(
                 text("UPDATE chat_threads SET snapshot=:snapshot WHERE thread_id=:thread"),
@@ -886,6 +1075,378 @@ class ChatTaskStore:
                     "state": _json(state) if state is not None else None,
                 },
             )
+
+    def _assert_idle(self, connection: Connection, thread_id: str) -> None:
+        active = connection.execute(
+            text(
+                "SELECT 1 FROM chat_runs WHERE thread_id=:id "
+                "AND status IN ('queued','running','cancelling') LIMIT 1"
+            ),
+            {"id": thread_id},
+        ).first()
+        if active:
+            raise ThreadBusyError("会话仍有任务正在执行，完成或停止后才能修改会话记忆。")
+
+    def _read_memory_meta(self, connection: Connection, thread_id: str) -> ThreadMemoryMeta:
+        row = (
+            connection.execute(
+                text(
+                    "SELECT memory_epoch, rebuild_required FROM chat_threads WHERE thread_id=:id"
+                ),
+                {"id": thread_id},
+            )
+            .mappings()
+            .first()
+        )
+        forgotten_rows = connection.execute(
+            text(
+                "SELECT message_id, turn_id FROM chat_forgotten_messages "
+                "WHERE thread_id=:id ORDER BY forgotten_at, message_id"
+            ),
+            {"id": thread_id},
+        ).all()
+        forgotten_message_ids = [str(item[0]) for item in forgotten_rows]
+        forgotten_turn_ids = list(dict.fromkeys(str(item[1]) for item in forgotten_rows))
+        return ThreadMemoryMeta(
+            thread_id=thread_id,
+            memory_epoch=int(row["memory_epoch"]) if row else 1,
+            rebuild_required=bool(row["rebuild_required"]) if row else False,
+            forgotten_message_ids=forgotten_message_ids,
+            forgotten_turn_ids=forgotten_turn_ids,
+        )
+
+    def thread_owner(self, thread_id: str) -> int | None:
+        with self.transaction() as connection:
+            owner = connection.execute(
+                text("SELECT user_id FROM chat_threads WHERE thread_id=:id"),
+                {"id": thread_id},
+            ).scalar()
+            return int(owner) if owner is not None else None
+
+    def get_thread_memory_meta(
+        self, user_id: int, thread_id: str, *, allow_missing: bool = False
+    ) -> ThreadMemoryMeta:
+        with self.transaction() as connection:
+            row = (
+                connection.execute(
+                    text(
+                        "SELECT t.user_id FROM chat_threads t WHERE t.thread_id=:id "
+                        "AND NOT EXISTS "
+                        "(SELECT 1 FROM chat_thread_trash x WHERE x.thread_id=t.thread_id)"
+                    ),
+                    {"id": thread_id},
+                )
+                .first()
+            )
+            if row is None:
+                if allow_missing:
+                    trashed = connection.execute(
+                        text("SELECT 1 FROM chat_thread_trash WHERE thread_id=:id"),
+                        {"id": thread_id},
+                    ).first()
+                    if trashed is not None:
+                        raise ThreadNotFoundError(thread_id)
+                    return ThreadMemoryMeta(thread_id=thread_id)
+                raise ThreadNotFoundError(thread_id)
+            if int(row[0]) != user_id:
+                raise ThreadNotFoundError(thread_id)
+            return self._read_memory_meta(connection, thread_id)
+
+    @staticmethod
+    def _matching_message_rows(
+        connection: Connection,
+        thread_id: str,
+        turn_ids: list[str],
+        message_ids: list[str] | None = None,
+    ) -> list[tuple[str, str]]:
+        turn_set = {str(item).strip() for item in turn_ids if str(item).strip()}
+        msg_set = {str(item).strip() for item in (message_ids or []) if str(item).strip()}
+        if not turn_set and not msg_set:
+            return []
+        rows = connection.execute(
+            text("SELECT id FROM chat_messages WHERE thread_id=:id ORDER BY position"),
+            {"id": thread_id},
+        ).scalars().all()
+        matched: list[tuple[str, str]] = []
+        for raw_id in rows:
+            mid = str(raw_id)
+            tid = mid.rsplit(":", 1)[0]
+            if mid in msg_set or tid in turn_set or mid in turn_set:
+                matched.append((mid, tid))
+        return matched
+
+    def forget_turns(
+        self,
+        user_id: int,
+        thread_id: str,
+        turn_ids: list[str],
+        *,
+        message_ids: list[str] | None = None,
+        reset_summary: bool = False,
+        reason: str | None = None,
+    ) -> tuple[ThreadMemoryMeta, list[str]]:
+        now = time.time()
+        with self.transaction() as connection:
+            if self.postgres:
+                connection.execute(
+                    text("SELECT thread_id FROM chat_threads WHERE thread_id=:id FOR UPDATE"),
+                    {"id": thread_id},
+                )
+            self._owner(connection, user_id, thread_id)
+            self._assert_idle(connection, thread_id)
+            matched = self._matching_message_rows(connection, thread_id, turn_ids, message_ids)
+            existing = {
+                str(item)
+                for item in connection.execute(
+                    text("SELECT message_id FROM chat_forgotten_messages WHERE thread_id=:id"),
+                    {"id": thread_id},
+                ).scalars()
+            }
+            newly_forgotten: list[str] = []
+            for mid, tid in matched:
+                if mid in existing:
+                    continue
+                connection.execute(
+                    text(
+                        "INSERT INTO chat_forgotten_messages"
+                        "(thread_id,message_id,turn_id,forgotten_at,reason) "
+                        "VALUES (:thread,:mid,:tid,:now,:reason) ON CONFLICT DO NOTHING"
+                    ),
+                    {
+                        "thread": thread_id,
+                        "mid": mid,
+                        "tid": tid,
+                        "now": now,
+                        "reason": reason,
+                    },
+                )
+                newly_forgotten.append(mid)
+            if newly_forgotten or reset_summary:
+                connection.execute(
+                    text(
+                        "UPDATE chat_threads SET memory_epoch=memory_epoch+1, updated_at=:now "
+                        "WHERE thread_id=:id"
+                    ),
+                    {"id": thread_id, "now": now},
+                )
+            return self._read_memory_meta(connection, thread_id), newly_forgotten
+
+    def purge_turns(
+        self,
+        user_id: int,
+        thread_id: str,
+        turn_ids: list[str],
+        *,
+        reason: str | None = None,
+    ) -> tuple[ThreadMemoryMeta, list[str]]:
+        del reason
+        now = time.time()
+        with self.transaction() as connection:
+            if self.postgres:
+                connection.execute(
+                    text("SELECT thread_id FROM chat_threads WHERE thread_id=:id FOR UPDATE"),
+                    {"id": thread_id},
+                )
+            self._owner(connection, user_id, thread_id)
+            self._assert_idle(connection, thread_id)
+            matched = self._matching_message_rows(connection, thread_id, turn_ids)
+            deleted_ids = [mid for mid, _ in matched]
+            target_turns = {str(item).strip() for item in turn_ids if str(item).strip()} | {
+                tid for _, tid in matched
+            }
+            if deleted_ids:
+                for mid in deleted_ids:
+                    connection.execute(
+                        text(
+                            "DELETE FROM chat_forgotten_messages "
+                            "WHERE thread_id=:thread AND message_id=:mid"
+                        ),
+                        {"thread": thread_id, "mid": mid},
+                    )
+                    connection.execute(
+                        text("DELETE FROM chat_messages WHERE thread_id=:thread AND id=:mid"),
+                        {"thread": thread_id, "mid": mid},
+                    )
+            if target_turns:
+                run_rows = connection.execute(
+                    text("SELECT id, state FROM chat_runs WHERE thread_id=:thread"),
+                    {"thread": thread_id},
+                ).all()
+                for rid, raw_state in run_rows:
+                    parsed_state = json.loads(raw_state) if raw_state else {}
+                    if parsed_state.get("turn_id") in target_turns:
+                        connection.execute(
+                            text("DELETE FROM chat_events WHERE run_id=:rid"), {"rid": rid}
+                        )
+                        redacted = _json(
+                            {
+                                "run_id": rid,
+                                "thread_id": thread_id,
+                                "turn_id": parsed_state.get("turn_id"),
+                                "trace_id": parsed_state.get("trace_id"),
+                                "user_id": user_id,
+                                "purged": True,
+                            }
+                        )
+                        connection.execute(
+                            text(
+                                "UPDATE chat_runs SET result=NULL, error='PURGED', state=:state "
+                                "WHERE id=:rid"
+                            ),
+                            {"rid": rid, "state": redacted},
+                        )
+                snap_raw = connection.execute(
+                    text("SELECT snapshot FROM chat_threads WHERE thread_id=:id"),
+                    {"id": thread_id},
+                ).scalar()
+                if snap_raw:
+                    snap = json.loads(snap_raw)
+                    if snap.get("turn_id") in target_turns:
+                        connection.execute(
+                            text("UPDATE chat_threads SET snapshot=NULL WHERE thread_id=:id"),
+                            {"id": thread_id},
+                        )
+            if deleted_ids:
+                connection.execute(
+                    text(
+                        "UPDATE chat_threads SET memory_epoch=memory_epoch+1, "
+                        "rebuild_required=TRUE, updated_at=:now WHERE thread_id=:id"
+                    ),
+                    {"id": thread_id, "now": now},
+                )
+            return self._read_memory_meta(connection, thread_id), deleted_ids
+
+    def mark_thread_rebuilt(self, user_id: int, thread_id: str, epoch: int) -> None:
+        with self.transaction() as connection:
+            self._owner(connection, user_id, thread_id)
+            connection.execute(
+                text(
+                    "UPDATE chat_threads SET rebuild_required=FALSE "
+                    "WHERE thread_id=:id AND memory_epoch=:epoch"
+                ),
+                {"id": thread_id, "epoch": epoch},
+            )
+
+    def search_structured(
+        self,
+        user_id: int,
+        query: HistorySearchQuery,
+        *,
+        current_thread_id: str | None,
+        limit: int = 8,
+    ) -> list[HistoryMatch]:
+        if query.scope == "current_thread" and current_thread_id is None:
+            return []
+        with self.transaction() as connection:
+            if query.scope == "current_thread" and current_thread_id is not None:
+                self._owner(connection, user_id, current_thread_id)
+            clauses = [
+                "t.user_id=:user",
+                "NOT EXISTS (SELECT 1 FROM chat_thread_trash x WHERE x.thread_id=t.thread_id)",
+                "NOT EXISTS (SELECT 1 FROM chat_forgotten_messages f "
+                "WHERE f.thread_id=m.thread_id AND f.message_id=m.id)",
+            ]
+            params: dict[str, Any] = {
+                "user": user_id,
+                "limit": max(limit * 8, 64),
+            }
+            if query.scope == "current_thread" and current_thread_id is not None:
+                clauses.append("t.thread_id=:thread")
+                params["thread"] = current_thread_id
+            if query.date_from is not None:
+                from_ts = (
+                    datetime.combine(query.date_from, dt_time.min, tzinfo=UTC).timestamp() - 86400
+                )
+                clauses.append("COALESCE(m.created_at_ts, t.updated_at) >= :from_ts")
+                params["from_ts"] = from_ts
+            if query.date_to is not None:
+                to_ts = (
+                    datetime.combine(query.date_to, dt_time.max, tzinfo=UTC).timestamp() + 86400
+                )
+                clauses.append("COALESCE(m.created_at_ts, t.updated_at) <= :to_ts")
+                params["to_ts"] = to_ts
+            terms: list[str] = []
+            if query.meal_name:
+                terms.append(query.meal_name)
+            terms.extend(query.keywords)
+            if terms:
+                like_parts: list[str] = []
+                for idx, term in enumerate(terms):
+                    cleaned = term.strip()
+                    if not cleaned:
+                        continue
+                    escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    key = f"kw_{idx}"
+                    params[key] = f"%{escaped}%"
+                    like_parts.append(
+                        f"(LOWER(m.content) LIKE LOWER(:{key}) ESCAPE '\\' "
+                        f"OR LOWER(COALESCE(m.meal_names,'')) LIKE LOWER(:{key}) ESCAPE '\\')"
+                    )
+                if like_parts:
+                    clauses.append("(" + " OR ".join(like_parts) + ")")
+            sql = (
+                "SELECT m.thread_id, m.payload, m.position, t.updated_at, m.meal_names "
+                "FROM chat_messages m JOIN chat_threads t ON t.thread_id=m.thread_id "
+                f"WHERE {' AND '.join(clauses)} "
+                "ORDER BY t.updated_at DESC, m.position DESC LIMIT :limit"
+            )
+            rows = connection.execute(text(sql), params).all()
+        scored: list[tuple[float, float, int, HistoryMatch]] = []
+        for thread_id, payload, position, updated_at, raw_meals in rows:
+            msg = ConversationMessage.model_validate_json(payload).model_copy(
+                update={"position": int(position)}
+            )
+            if (msg.response or {}).get("unverified_partial"):
+                continue
+            meals = json.loads(raw_meals) if raw_meals else None
+            score = score_structured_message(msg, query, meal_names=meals)
+            if score <= 0:
+                continue
+            scored.append(
+                (
+                    score,
+                    float(updated_at),
+                    int(position),
+                    HistoryMatch(thread_id=str(thread_id), message=msg),
+                )
+            )
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [item[3] for item in scored[:limit]]
+
+    def iter_indexable_messages(
+        self, *, user_id: int | None = None, thread_id: str | None = None
+    ) -> list[IndexedChatMessage]:
+        with self.transaction() as connection:
+            clauses = [
+                "NOT EXISTS (SELECT 1 FROM chat_thread_trash x WHERE x.thread_id=t.thread_id)",
+                "NOT EXISTS (SELECT 1 FROM chat_forgotten_messages f "
+                "WHERE f.thread_id=m.thread_id AND f.message_id=m.id)",
+            ]
+            params: dict[str, Any] = {}
+            if user_id is not None:
+                clauses.append("t.user_id=:user")
+                params["user"] = user_id
+            if thread_id is not None:
+                clauses.append("t.thread_id=:thread")
+                params["thread"] = thread_id
+            rows = connection.execute(
+                text(
+                    "SELECT t.user_id, m.thread_id, m.payload, m.position "
+                    "FROM chat_messages m JOIN chat_threads t ON t.thread_id=m.thread_id "
+                    f"WHERE {' AND '.join(clauses)} ORDER BY t.user_id, m.thread_id, m.position"
+                ),
+                params,
+            ).all()
+        items: list[IndexedChatMessage] = []
+        for owner, tid, payload, position in rows:
+            msg = ConversationMessage.model_validate_json(payload).model_copy(
+                update={"position": int(position)}
+            )
+            if is_message_indexable(msg):
+                items.append(
+                    IndexedChatMessage(user_id=int(owner), thread_id=str(tid), message=msg)
+                )
+        return items
 
     def import_history(self, source: Any) -> dict[str, int]:
         """Import and verify the entire SQLite snapshot atomically; never overwrite conflicts."""
@@ -914,15 +1475,17 @@ class ChatTaskStore:
                 "JOIN conversation_messages m ON m.thread_id=c.thread_id ORDER BY m.sequence"
             ).fetchall()
         with self.transaction() as connection:
-            imported = set(connection.execute(
-                text("SELECT thread_id FROM chat_history_imports")
-            ).scalars())
-            visible = set(connection.execute(
-                text(
-                    "SELECT thread_id FROM chat_threads c WHERE NOT EXISTS "
-                    "(SELECT 1 FROM chat_thread_trash t WHERE t.thread_id=c.thread_id)"
-                )
-            ).scalars())
+            imported = set(
+                connection.execute(text("SELECT thread_id FROM chat_history_imports")).scalars()
+            )
+            visible = set(
+                connection.execute(
+                    text(
+                        "SELECT thread_id FROM chat_threads c WHERE NOT EXISTS "
+                        "(SELECT 1 FROM chat_thread_trash t WHERE t.thread_id=c.thread_id)"
+                    )
+                ).scalars()
+            )
             for user_id, thread_id, payload in rows:
                 if thread_id in imported and thread_id not in visible:
                     continue

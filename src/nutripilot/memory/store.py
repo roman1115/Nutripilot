@@ -1,4 +1,4 @@
-"""Replaceable in-memory semantic-memory boundary for offline execution."""
+"""Replaceable in-memory semantic-memory boundary and controlled UserMemory exports."""
 
 from __future__ import annotations
 
@@ -8,6 +8,26 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from nutripilot.domain.user_memory import (
+    MAX_ACTIVE_USER_MEMORIES,
+    MAX_INJECTED_USER_MEMORIES,
+    MAX_INJECTED_USER_MEMORY_CHARS,
+    UserMemory,
+    project_user_memories_for_context,
+    validate_user_memory_content,
+)
+
+__all__ = [
+    "MAX_ACTIVE_USER_MEMORIES",
+    "MAX_INJECTED_USER_MEMORIES",
+    "MAX_INJECTED_USER_MEMORY_CHARS",
+    "InMemoryLongTermMemory",
+    "MemoryRecord",
+    "UserMemory",
+    "project_user_memories_for_context",
+    "validate_user_memory_content",
+]
 
 
 class MemoryRecord(BaseModel):

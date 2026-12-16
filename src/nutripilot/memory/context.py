@@ -52,6 +52,23 @@ def ordered_messages(state: AgentState) -> list[AnyMessage]:
     ]
 
 
+def diet_memory_content(message: AnyMessage, messages: list[AnyMessage]) -> Any:
+    if message.additional_kwargs.get("unverified_partial"):
+        return "上一轮助手回复在生成中途被用户停止，未完成完整核对，不作为事实或建议依据。"
+    turn = message.additional_kwargs.get("turn_id") or str(message.id).rsplit(":", 1)[0]
+    for candidate in messages:
+        candidate_turn = candidate.additional_kwargs.get("turn_id") or str(candidate.id).rsplit(
+            ":", 1
+        )[0]
+        ref = candidate.additional_kwargs.get("diet_context")
+        if candidate_turn == turn and ref:
+            return json.dumps({
+                "diet_reference": ref,
+                "notice": "历史饮食业务轮；有效数据必须重新查本人数据库，不从聊天还原。",
+            }, ensure_ascii=False)
+    return message.content
+
+
 def conversation_context(state: AgentState) -> dict[str, Any]:
     """Project shared conversation data without changing stored originals."""
     snapshot = state.get("context_snapshot") or {}
@@ -61,12 +78,13 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
             "conversation_summary": snapshot["conversation_summary"],
             "history_recall": snapshot.get("history_recall", []),
             "recent_objects": snapshot.get("recent_objects", []),
+            "user_memories": snapshot.get("user_memories", []),
         }
     if state.get("messages") or state.get("memory_summary"):
         recent = [
             {
                 "role": "assistant" if message.type == "ai" else "user",
-                "content": message.content,
+                "content": diet_memory_content(message, ordered_messages(state)),
             }
             for message in ordered_messages(state)
             if message.id != f"{state.get('turn_id')}:user"
@@ -89,6 +107,7 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
                 for message in ordered_messages(state)
                 if message.additional_kwargs.get("displayed_meals")
             ],
+            "user_memories": state.get("user_memories", []),
         }
     # Old checkpoints and isolated agent callers retain a read-only compatibility path.
     return {
@@ -96,6 +115,7 @@ def conversation_context(state: AgentState) -> dict[str, Any]:
         "conversation_summary": state.get("conversation_summary"),
         "history_recall": [],
         "recent_objects": [],
+        "user_memories": state.get("user_memories", []),
     }
 
 

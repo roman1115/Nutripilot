@@ -130,6 +130,145 @@ def verify_chat_navigation(page: Page) -> list[str]:
         page.remove_listener("request", record_cancellation)
 
 
+def verify_streaming_markdown(page: Page, output_dir: Path) -> list[str]:
+    """Verify incremental deltas, stream_reset, safe Markdown rendering, and final replacement."""
+    run_id = uuid4().hex
+    thread_id_box: list[str] = []
+
+    def submit_run(route: Route) -> None:
+        thread_id = route.request.url.split("/threads/")[1].split("/")[0]
+        thread_id_box.append(thread_id)
+        route.fulfill(
+            status=202,
+            json={
+                "id": run_id,
+                "thread_id": thread_id,
+                "turn_id": uuid4().hex,
+                "trace_id": "",
+                "status": "queued",
+                "kind": "chat",
+            },
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    def stream_events(route: Route) -> None:
+        thread_id = thread_id_box[-1]
+        final_md = (
+            "### 烹饪要点\n\n"
+            "- **冷水下锅**：受热更均匀\n"
+            "- **控制火候**：水开后转小火\n\n"
+            "参考 [CDC 安全指南](https://www.cdc.gov/food-safety/foods/chicken.html) "
+            "与 [忽略非法脚本](javascript:alert(1))。"
+        )
+        events = [
+            (
+                1,
+                "tool_start",
+                {
+                    "tool_name": "get_recipe",
+                    "call_id": "c1",
+                    "status": "running",
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                2,
+                "delta",
+                {
+                    "delta": "旧草稿第一段，稍后会被重置。",
+                    "generation_id": "g1",
+                    "offset": 0,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                3,
+                "stream_reset",
+                {"reason": "revision", "generation_id": "g2", "thread_id": thread_id},
+            ),
+            (
+                4,
+                "delta",
+                {
+                    "delta": "### 烹饪要点\n\n- **冷水下锅**：",
+                    "generation_id": "g2",
+                    "offset": 0,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                5,
+                "delta",
+                {
+                    "delta": "- **冷水下锅**：受热更均匀",
+                    "generation_id": "g2",
+                    "offset": 9,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                6,
+                "tool_end",
+                {
+                    "tool_name": "get_recipe",
+                    "call_id": "c1",
+                    "status": "success",
+                    "duration_ms": 12.5,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                7,
+                "completed",
+                {
+                    "thread_id": thread_id,
+                    "phase": "COMPLETED",
+                    "run_status": "completed",
+                    "final_response": {"message": final_md},
+                },
+            ),
+        ]
+        body = "".join(
+            f"id: {seq}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            for seq, name, data in events
+        )
+        route.fulfill(
+            status=200,
+            headers={"Content-Type": "text/event-stream", "Access-Control-Allow-Origin": "*"},
+            body=body,
+        )
+
+    page.route("**/api/v1/threads/*/runs", submit_run)
+    page.route(f"**/api/v1/runs/{run_id}/events?after=*", stream_events)
+    try:
+        navigate_view(page, "对话")
+        page.get_by_role("button", name="新对话", exact=True).click()
+        composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
+        composer.fill("流式与Markdown回归")
+        page.get_by_role("button", name="发送消息", exact=True).click()
+        prose = page.locator(".message-assistant .markdown-body").last
+        expect(prose.locator("h4")).to_have_text("烹饪要点")
+        expect(prose.locator("li")).to_have_count(2)
+        expect(prose.locator("strong").first).to_have_text("冷水下锅")
+        expect(prose).not_to_contain_text("旧草稿第一段")
+        expect(prose).not_to_contain_text("冷水下锅：- **冷水下锅**")
+        expect(prose.locator("a")).to_have_count(1)
+        expect(prose.locator("a").first).to_have_attribute(
+            "href", "https://www.cdc.gov/food-safety/foods/chicken.html"
+        )
+        for width, height in ((1440, 1000), (390, 844), (320, 740)):
+            page.set_viewport_size({"width": width, "height": height})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path=str(output_dir / "streaming-markdown.png"), full_page=True)
+        return [
+            "streaming reset clears old draft and deduplicates overlapping offsets",
+            "markdown renders headings, bold items, lists, and only safe http(s) links",
+        ]
+    finally:
+        page.unroute("**/api/v1/threads/*/runs", submit_run)
+        page.unroute(f"**/api/v1/runs/{run_id}/events?after=*", stream_events)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:5173")
@@ -250,26 +389,44 @@ def main() -> None:
             page.get_by_role("textbox", name="发送给 NutriPilot 的消息").fill(
                 "制定一日三餐饮食计划，每日1500千卡，每天蛋白质至少80克。没有口味菜系和食材限制。"
             )
-            page.get_by_role("button", name="发送消息", exact=True).click()
-            expect(page.locator(".plan-preview summary")).to_have_text(
-                "餐单明细（3 餐）", timeout=120000 if args.real else 15000
-            )
-            expect(page.locator(".confirmation-meals")).to_contain_text("整菜营养合计")
-            expect(page.locator(".confirmation-meals")).not_to_contain_text("匹配容差")
-            original_names = page.locator(".plan-preview li strong").all_text_contents()
+            with page.expect_response(
+                re.compile(r"/api/v1/diet/previews/[^/]+$"),
+                timeout=120000 if args.real else 15000,
+            ) as prepared:
+                page.get_by_role("button", name="发送消息", exact=True).click()
+            preview_response = prepared.value
+            assert preview_response.ok, preview_response.text()
+            plans_url = preview_response.url.split("/api/v1/")[0] + "/api/v1/meal-plans"
+            headers = {"X-User-ID": str(args.user_id)}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            existing = page.request.get(plans_url, headers=headers)
+            assert existing.ok, existing.text()
+            existing_ids = {plan["id"] for plan in existing.json()}
+            confirm = page.get_by_role("button", name="确认执行", exact=True)
+            meals = page.locator(".confirmation-meals")
+            expect(confirm).to_be_enabled(timeout=120000 if args.real else 15000)
+            expect(meals.locator("li")).to_have_count(3)
+            expect(meals).to_contain_text("份量未知：未提供个人份量")
+            original_names = meals.locator("li strong").all_text_contents()
             page.get_by_role("button", name="换一批菜品", exact=True).click()
-            expect(page.locator(".plan-preview summary")).to_have_text(
-                "餐单明细（3 餐）", timeout=120000 if args.real else 15000
-            )
-            expect(page.locator(".plan-preview li strong").first).not_to_have_text(
+            expect(meals.locator("li strong").first).not_to_have_text(
                 original_names[0], timeout=120000 if args.real else 15000
             )
-            replacement_names = page.locator(".plan-preview li strong").all_text_contents()
+            expect(confirm).to_be_enabled(timeout=120000 if args.real else 15000)
+            expect(meals.locator("li")).to_have_count(3)
+            replacement_names = meals.locator("li strong").all_text_contents()
             assert not set(original_names) & set(replacement_names)
+            before_confirmation = page.request.get(plans_url, headers=headers)
+            assert before_confirmation.ok, before_confirmation.text()
+            assert {plan["id"] for plan in before_confirmation.json()} == existing_ids
+            checks.append("preparing and replacing a plan never saves formal data")
             checks.append("pending plan can replace recipes before confirmation")
-            page.locator(".plan-preview summary").click()
-            expect(page.locator(".plan-preview li")).to_have_count(3)
-            expect(page.locator(".plan-preview li").first).to_contain_text("蛋白质")
+            page.reload()
+            page.wait_for_load_state("networkidle")
+            expect(confirm).to_be_enabled()
+            assert meals.locator("li strong").all_text_contents() == replacement_names
+            checks.append("authoritative diet preview restores after reload")
             page.screenshot(path=str(args.output_dir / "plan-preview.png"), full_page=True)
             for width, height in ((390, 844), (320, 740)):
                 page.set_viewport_size({"width": width, "height": height})
@@ -285,39 +442,41 @@ def main() -> None:
                     animations="disabled",
                 )
             page.set_viewport_size({"width": 1440, "height": 1000})
-            page.get_by_role("button", name="确认执行", exact=True).click()
+            confirm.click()
             expect(page.locator(".confirmation-panel")).not_to_be_visible(
                 timeout=120000 if args.real else 15000
             )
-            checks.append(
-                "plan preview shows whole recipe ranges without personal target judgments"
+            expect(page.get_by_role("button", name="发送消息", exact=True)).to_be_visible(
+                timeout=120000 if args.real else 15000
             )
+            checks.append("plan preview preserves unknown personal portions and nutrition")
             navigate_view(page, "饮食计划")
-            expect(page.locator(".plan-meal-row")).to_have_count(3, timeout=10000)
-            saved_names = [
-                name.replace("菜谱来源", "").strip()
-                for name in page.locator(".plan-meal-row > strong").all_text_contents()
-            ]
+            expect(page.get_by_role("heading", name="周餐单", exact=True)).to_be_visible()
+            expect(page.locator(".diet-plan-slot li")).to_have_count(3, timeout=10000)
+            saved_names = page.locator(".diet-plan-slot li > span").all_text_contents()
             assert saved_names == replacement_names
-            expect(page.locator(".plan-day-heading")).to_contain_text("蛋白质")
-            expect(page.locator(".plan-calories")).to_contain_text("所选整菜合计")
-            assert page.locator(".notice-warning > div").evaluate_all(
-                "nodes => nodes.every(node => node.getBoundingClientRect().width > 200)"
+            expect(page.locator(".diet-plan-slot li small").first).to_have_text("未知")
+            page.reload()
+            page.wait_for_load_state("networkidle")
+            expect(page.locator(".diet-plan-slot li")).to_have_count(3)
+            assert (
+                page.locator(".diet-plan-slot li > span").all_text_contents() == replacement_names
             )
+            saved = page.request.get(plans_url, headers=headers)
+            assert saved.ok, saved.text()
+            assert len({plan["id"] for plan in saved.json()} - existing_ids) == 1
             page.screenshot(path=str(args.output_dir / "saved-plan.png"), full_page=True)
-            checks.append("approved plan persists and lists calories and protein")
+            checks.append("approved week plan persists without duplicate meals on reload")
             for width, height in ((1440, 1000), (390, 844), (320, 740)):
                 page.set_viewport_size({"width": width, "height": height})
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-                assert page.locator(".notice-warning > div").evaluate_all(
-                    "nodes => nodes.every(node => node.getBoundingClientRect().width > 150)"
-                )
+                expect(page.locator(".diet-plan-slot li")).to_have_count(3)
                 page.screenshot(
                     path=str(args.output_dir / f"saved-plan-{width}.png"),
                     full_page=True,
                     animations="disabled",
                 )
-            checks.append("saved plan ranges, sources and notices fit desktop and mobile layouts")
+            checks.append("saved week plan fits desktop and mobile layouts")
             page.set_viewport_size({"width": 1440, "height": 1000})
             navigate_view(page, "对话")
             close_activity = page.get_by_role("button", name="关闭执行过程", exact=True)
@@ -345,6 +504,8 @@ def main() -> None:
                 path=str(args.output_dir / "mobile.png"), full_page=True, animations="disabled"
             )
             checks.append("mobile layout fits without horizontal overflow")
+            if not args.real:
+                checks.extend(verify_streaming_markdown(page, args.output_dir))
             assert not errors, errors
             result = {"checks": checks, "page_errors": errors}
             (args.output_dir / "result.json").write_text(

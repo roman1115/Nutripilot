@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import math
 import re
+import threading
 from itertools import pairwise
 from typing import Any
 
@@ -53,21 +54,26 @@ class BGEEmbedder:
         self.model_name = model_name
         self.device = device
         self._model: Any | None = None
+        self._load_lock = threading.Lock()
         self.dimension = 1024
 
     def _load(self) -> Any:
         if self._model is None:
-            try:
-                module = importlib.import_module("sentence_transformers")
-            except ImportError as exc:
-                raise RuntimeError("sentence-transformers is required to use BGEEmbedder") from exc
-            self._model = module.SentenceTransformer(self.model_name, device=self.device)
+            with self._load_lock:
+                if self._model is None:
+                    try:
+                        module = importlib.import_module("sentence_transformers")
+                    except ImportError as exc:
+                        raise RuntimeError(
+                            "sentence-transformers is required to use BGEEmbedder"
+                        ) from exc
+                    self._model = module.SentenceTransformer(self.model_name, device=self.device)
         return self._model
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         import asyncio
 
-        model = self._load()
+        model = await asyncio.to_thread(self._load)
         vectors = await asyncio.to_thread(
             model.encode,
             texts,
