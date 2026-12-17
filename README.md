@@ -1,185 +1,201 @@
 <div align="center">
+  <img src="docs/assets/logo.svg" alt="NutriPilot Logo" width="60" height="60" />
+  <h1>NutriPilot</h1>
+  <p>面向日常饮食决策与个人饮食管理的多智能体全栈应用，基于 FastAPI、LangGraph、MCP 与 React 构建。</p>
 
-# 🥗 NutriPilot
+  <p>
+    <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12+-1F6B4E?style=flat&labelColor=27272A" alt="Python 3.12+" /></a>
+    <a href="src/nutripilot/agent/graph.py"><img src="https://img.shields.io/badge/Agent-LangGraph-1F6B4E?style=flat&labelColor=27272A" alt="LangGraph" /></a>
+    <a href="web/package.json"><img src="https://img.shields.io/badge/Frontend-React_19-1F6B4E?style=flat&labelColor=27272A" alt="React 19" /></a>
+    <a href="docker-compose.yml"><img src="https://img.shields.io/badge/Deploy-Docker_Compose-1F6B4E?style=flat&labelColor=27272A" alt="Docker Compose" /></a>
+  </p>
 
-**面向日常饮食决策与个人饮食管理的多智能体（Multi-Agent）全栈产品**
-
-[![Python 3.12+](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1F6B4E)](https://langchain-ai.github.io/langgraph/)
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![React 19](https://img.shields.io/badge/Frontend-React_19_+_TypeScript-3178C6?logo=react&logoColor=white)](web/)
-[![MCP](https://img.shields.io/badge/Protocol-MCP_Streamable_HTTP-D97736)](https://modelcontextprotocol.io/)
-[![Infrastructure](https://img.shields.io/badge/Infra-PostgreSQL_%C2%B7_Redis_%C2%B7_Qdrant-2F6D8C)](#-系统架构)
-
-*可控的多智能体规划 · 确定性过敏原门禁 · 可追溯营养依据 · 温馨自然食谱风交互体验*
-
-[核心能力](#-核心能力) · [系统架构](#-系统架构) · [快速开始](#-快速开始) · [质量检查与评测](#-质量检查与评测基线) · [文档索引](#-文档索引) · [边界说明](#-安全与诚实边界)
-
+  <p>
+    <a href="#功能特性">功能特性</a> ·
+    <a href="#界面预览">界面预览</a> ·
+    <a href="#系统架构">系统架构</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#常用环境变量">环境变量</a> ·
+    <a href="#文档">文档</a>
+  </p>
 </div>
 
----
+![对话与餐食推荐界面](docs/assets/preview-chat.png)
 
-## ✨ 核心能力
+## 功能特性
 
-NutriPilot 对标 **CookHero** 产品完整度构建日常饮食决策与饮食管理全链路，覆盖从餐食推荐、个人食谱、实际记餐到只读扩展与持久会话的完整闭环：
+### 对话式饮食决策与扩展
+- **多层协同编排**：由 `IntentAgent`、`PlannerAgent` 与 `RecommendationAgent` 协同处理热量推荐、做法查询、结构化记餐草稿与多日餐单规划。
+- **按轮次授权只读扩展**：在输入框按当轮按需开启 Tavily 联网搜索/深度研究、自定义只读 MCP Server（AES-256-GCM 凭据加密与 SSRF 防护）以及只读专家子代理。
+- **回答溯源与护栏**：`RiskGuard` 与 `OutputGuard` 负责入口风险拦截与 `Fact Grounding` 核验，推荐卡片明确标注营养估算依据与过敏原边界。
 
-| 领域 | 核心功能 | 设计与可靠性保障 |
+### 日常记餐与营养分析
+- **多渠道记餐**：支持结构化表单录入、自然语言文本解析、照片识别草稿拆分以及包装营养标签核对。
+- **SVG 营养仪表与目标时间线**：按当日生效的营养目标渲染热量圆环与蛋白质/脂肪/碳水进度条；未知数值或未声明完整日记录保持如实标注，绝不补零或伪造精确度。
+- **周餐单与私人食谱**：支持 7 日餐单预览保存、单日聚焦、整周复制、餐次直接标记已吃；支持私人食谱与个人食物库维护、原料匹配、烹饪份数换算及实时营养试算。
+
+### 画像、记忆与持久可靠性
+- **长期画像与记忆治理**：独立维护偏好、忌口与过敏原（与食品自身过敏原严格隔离不互推），支持结构化长期记忆增删改查、乐观锁并发冲突检测，以及单轮对话记忆的逻辑遗忘与物理擦除。
+- **独立 Worker 持久会话**：对话与确认任务异步入队由独立 Worker 执行，切换页面、刷新或服务重启后通过 LangGraph Checkpoint 与 SSE 事件重放无缝恢复。
+- **高风险写入预览确认**：所有正式数据写入操作均须先生成版本化预览并由用户显式确认后落库。
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <strong>饮食记录与营养仪表</strong><br />
+      <sub>匹配食材营养、SVG 热量环与当日宏量目标进度</sub>
+      <br /><br />
+      <img src="docs/assets/preview-diet.png" alt="饮食记录与营养分析" />
+    </td>
+    <td width="33%" align="center">
+      <strong>周餐单管理</strong><br />
+      <sub>7 日餐单预览、单日聚焦、复制整周与一键记为已吃</sub>
+      <br /><br />
+      <img src="docs/assets/preview-plan.png" alt="周餐单管理" />
+    </td>
+    <td width="33%" align="center">
+      <strong>私人食谱与个人食物库</strong><br />
+      <sub>自建食谱试算、公共菜谱改编溯源与过敏原标注</sub>
+      <br /><br />
+      <img src="docs/assets/preview-recipes.png" alt="私人食谱与个人食物" />
+    </td>
+  </tr>
+</table>
+
+## 系统架构
+
+![NutriPilot 系统架构](docs/assets/architecture.svg)
+
+### 请求与执行路径
+1. **前端接入**：Web UI 通过 REST 管理业务数据，通过 SSE 订阅对话任务与增量文本流（支持断线后基于序号重放）。
+2. **异步调度**：FastAPI 完成鉴权、限流与幂等校验后，业务直连请求直接读写应用服务；对话与确认任务写入持久队列交由独立 Worker 消费（默认全局并发 4、单用户 3、同会话串行 1）。
+3. **图编排与门禁**：Worker 驱动 `LangGraph` 单一状态机在 Token 与耗时预算约束下运行；高风险写入流经预览确认节点后才能进入正式提交，已提交的写入不随取消生成而回滚。
+4. **检索与双模式同构**：通过统一 `ToolExecutor` 调用本地工具、Streamable HTTP `Nutrition MCP` 及按轮次放行的只读扩展；Docker 持久模式与零外部依赖的离线演示模式共用同一核心。
+
+### 技术栈与目录结构
+
+| 层次 | 选型 | 对应路径 |
 | :--- | :--- | :--- |
-| **🤖 AI 饮食决策与扩展** | `Intent` / `Planner` / `Recommendation` 分层协作、做法查询、按轮次授权的**联网搜索 & 深度研究**、**自定义只读 MCP Server** 与**只读专家子代理** | 结构化工具白名单规划、AES-256-GCM 凭据加密与 SSRF 防护、只读两层门禁、独立 Worker 持久会话（切页/刷新/重启不中断） |
-| **🍽️ 日常饮食管理** | **SVG 热量环与宏量仪表**、文字/照片记餐草稿拆分、包装标签核对、营养目标时间线、**周餐单**（单日聚焦与整周复制）、**私人食谱 & 个人食物库** | 未知数值绝不填充为 0、估算与已验证营养明确隔离、高风险写入需 **Human-in-the-loop** 预览确认与乐观锁防并发覆盖 |
-| **🧠 长期画像与记忆** | 饮食目标/口味/忌口/过敏原维护、字段修改溯源与并发版本锁、结构化长期记忆（烹饪习惯/厨房设备/家庭作息等）与菜品反馈 | 画像过敏原与食品自身过敏原独立标注不互推；支持单轮会话记忆**逻辑遗忘**与**物理擦除** |
-| **🎨 温馨自然食谱风前端** | 顶部 5 Tab 主导航（对话 / 饮食记录 / 周餐单 / 私人食谱 / 饮食偏好）+ 右上角独立 **⚙️ 设置中心**、统一**右侧滑出抽屉**与步骤卡片表单 | 默认对普通用户清爽收敛；开启**开发者模式**后按需解锁调用链回放（Trace）与离线质量评估面板，全断点适配桌面至 `320px` 窄屏 |
+| **前端界面** | React 19 · TypeScript · Vite · Lucide Icons | [web/](web/) |
+| **API 与调度** | FastAPI · Pydantic · 独立异步 Worker | [apps/api/](apps/api/) · [src/nutripilot/api/](src/nutripilot/api/) · [src/nutripilot/worker.py](src/nutripilot/worker.py) |
+| **编排与扩展** | LangGraph · Streamable HTTP MCP · Tavily · AES-256-GCM | [src/nutripilot/agent/](src/nutripilot/agent/) · [apps/nutrition_mcp/](apps/nutrition_mcp/) · [src/nutripilot/tools/](src/nutripilot/tools/) |
+| **存储与检索** | PostgreSQL 16 · Redis 7 · Qdrant · BGE / Lexical 重排 | [src/nutripilot/infrastructure/](src/nutripilot/infrastructure/) · [src/nutripilot/retrieval/](src/nutripilot/retrieval/) |
 
----
-
-## 🏗️ 系统架构
-
-```mermaid
-flowchart LR
-    U["用户端 Web (React 19 + TS)"] --> API["FastAPI API / 鉴权与幂等控制"]
-    API --> W["独立持久 Worker"]
-    W --> R["RiskGuard"]
-    R --> I["IntentAgent"]
-    I --> S{"Supervisor"}
-    S --> C["Clarify"]
-    S --> P["PlannerAgent"]
-    P --> T["ToolExecutor"]
-    T --> P
-    T --> H["Human Confirmation (预览确认)"]
-    H --> T
-    P --> A["RecommendationAgent"]
-    A --> O["Fact Grounding + OutputGuard"]
-    O --> U
-    T --> L["本地饮食工具 / 专家子代理"]
-    T --> M["MCP Client"]
-    M --> N["Nutrition MCP (Streamable HTTP)"]
-    M --> EMCP["外部只读 MCP / 联网研究"]
-    N --> DB["PostgreSQL + Qdrant + Redis"]
+```text
+nutripilot/
+├── apps/
+│   ├── api/                 # FastAPI ASGI 入口
+│   └── nutrition_mcp/       # 独立 Streamable HTTP 营养与菜谱检索 MCP 服务
+├── src/nutripilot/
+│   ├── agent/               # LangGraph 状态机、Agent 节点、路由与子代理运行时
+│   ├── api/                 # 路由、鉴权与 SSE 事件接口
+│   ├── application/         # 饮食记录、周餐单、私人食谱、画像记忆与对话服务
+│   ├── domain/              # 核心领域模型、饮食契约与营养计算规则
+│   ├── evaluation/          # 离线评测夹具与 CLI 基线Runner
+│   ├── infrastructure/      # PostgreSQL / Redis / Qdrant 适配、持久队列与 Checkpoint
+│   ├── memory/              # 画像版本、会话摘要压缩与遗忘/擦除
+│   ├── retrieval/           # 混合检索与重排（BGE / Lexical）
+│   ├── safety/              # RiskGuard、OutputGuard 与过敏原隔离规则
+│   ├── tools/               # ToolExecutor、本地工具、联网研究与外部只读 MCP
+│   └── tracing/             # Trace 记录与调用链回放
+└── web/                     # React 19 + TypeScript 前端应用
 ```
 
----
+## 快速开始
 
-## 🚀 快速开始
+### Docker Compose（推荐）
 
-### 获取代码
+前置条件：安装 Docker Desktop（Windows / macOS / Linux）。
 
 ```powershell
+# 1. 克隆仓库并准备环境变量
 git clone https://github.com/roman1115/nutripilot.git
 cd nutripilot
+Copy-Item .env.example .env
 ```
 
-> 若目标仓库或目录名不同，请同步替换上述 URL 与 `cd` 目录。
+按需编辑 `.env` 后启动完整服务栈：
 
-### 方式一：Docker Compose 本地全栈运行（推荐）
+```powershell
+# 2. 构建并启动（postgres / redis / qdrant / migrate / nutrition-mcp / api / worker / web）
+docker compose up -d --build
+```
 
-前置条件：Docker Desktop（Windows / macOS / Linux）。
+启动完成后访问（建议统一使用 `localhost` 以匹配默认 `WEB_ORIGIN` CORS 配置）：
+- Web 前端：<http://localhost:5173>
+- API 文档：<http://localhost:8000/docs>
+- 服务就绪探活：<http://localhost:8000/health/ready>
 
-1. **准备环境变量 `.env`**（可从 `.env.example` 或 `.env.showcase.example` 复制修改）：
-   - 填写模型与向量/检索配置（例如 DashScope `MODEL_API_KEY`、`MODEL_NAME=qwen-plus`、`MCP_INTERNAL_TOKEN`）。
-   - **本地单人使用免密设置**：由于 Compose 默认运行在 `APP_MODE=docker` 下，未配置访问令牌时建议在 `.env` 添加：
-     ```env
-     API_LOCAL_USER_ID=1
-     ```
-     （如需启用多用户令牌鉴权，则不设 `API_LOCAL_USER_ID`，改配 32 位以上随机令牌 `API_ACCESS_TOKENS={"your-32+-char-token":1}`。）
-   - 如需开启对话页「联网搜索 / 深度研究」，配置 `WEB_RESEARCH_PROVIDER=tavily` 与 `TAVILY_API_KEY`；如需保存自定义只读 MCP 鉴权密钥，配置 `EXTENSIONS_SECRET_KEY`。
-
-2. **构建并启动完整服务栈**：
-
-   ```powershell
-   docker compose up -d --build
-   ```
-
-3. **访问入口**（请使用 `localhost` 以匹配默认 `WEB_ORIGIN` CORS 配置）：
-   - **Web 前端**：<http://localhost:5173>
-   - **API 文档**：<http://localhost:8000/docs>
-   - **健康检查**：<http://localhost:8000/health/ready>
-
-4. **停止服务（保留数据库与向量卷）**：
-
-   ```powershell
-   docker compose down
-   ```
+```powershell
+# 3. 停止服务（保留数据库与向量数据卷）
+docker compose down
+```
 
 > [!WARNING]
-> 切勿在需要保留历史数据时使用 `docker compose down -v`，`-v` 会清空 `postgres_data`、`redis_data`、`qdrant_data` 与 `runtime_data` 持久化卷。
+> 需要保留历史记录与向量数据时，请勿执行 `docker compose down -v`，否则会删除 `postgres_data`、`redis_data`、`qdrant_data` 与 `runtime_data` 持久化卷。
 
----
+### 常用环境变量
 
-### 方式二：离线演示模式（零 API Key / 无需 Docker）
-
-使用 `FakeModelGateway`、Hashing Embedder、Lexical Reranker、内存存储与进程内 MCP Transport，适合快速浏览界面或无网络调试（停止进程后内存业务数据重置）。
-
-- **macOS / Linux 首次安装并启动**（需 Node.js 22.12+）：
-
-  ```bash
-  python3 -m pip install --target .runtime/tools uv
-  .runtime/tools/bin/uv sync --python 3.12 --extra dev --frozen
-  npm --prefix web ci
-  sh scripts/start_demo.sh
-  ```
-
-- **Windows PowerShell**：
-
-  ```powershell
-  .\scripts\start_demo.ps1
-  # 停止演示服务
-  .\scripts\stop_demo.ps1
-  ```
-
----
-
-### 方式三：持久化演示 / 真实展示与手动开发启动
+| 变量名 | 说明 | 典型配置 / 备注 |
+| :--- | :--- | :--- |
+| `MODEL_API_KEY` | 在线推理模型 API Key | DashScope / OpenAI 兼容接口密钥 |
+| `MODEL_NAME` | 默认对话与推理模型名 | 例如 `qwen-plus` |
+| `API_LOCAL_USER_ID` | 本地单人免密模式用户 ID | 本地调试可设为 `1`；启用多用户令牌鉴权时需移除 |
+| `API_ACCESS_TOKENS` | 多用户访问令牌映射（JSON） | 例如 `{"<32位以上随机令牌>": 1}` |
+| `MCP_INTERNAL_TOKEN` | `api` 与内部 `nutrition-mcp` 通信密钥 | 建议设为强随机字符串 |
+| `WEB_RESEARCH_PROVIDER` / `TAVILY_API_KEY` | 联网搜索与深度研究配置 | 启用时设 `tavily` 并配置对应 Key |
+| `EXTENSIONS_SECRET_KEY` | 自定义只读 MCP 鉴权凭据加密密钥 | 用于 AES-256-GCM 静态加密存储 |
 
 <details>
-<summary>展开查看：持久化演示模式、真实展示启动器、持久会话并发与手动本地调试命令</summary>
+<summary>展开查看：离线演示模式（零 API Key）、持久化演示与手动本地调试命令</summary>
 
-#### 1. 持久化演示模式（Fake 模型 + Docker 基础设施）
+#### 离线演示模式（零 API Key / 无需 Docker）
+
+使用 `FakeModelGateway` 与内存存储，适合快速浏览界面或离线调试（停止进程后内存业务数据重置）。
+
+```powershell
+# Windows PowerShell
+.\scripts\start_demo.ps1
+.\scripts\stop_demo.ps1
+```
 
 ```bash
+# macOS / Linux（需 Python 3.12 与 Node.js 22.12+）
+python3 -m pip install --target .runtime/tools uv
+.runtime/tools/bin/uv sync --python 3.12 --extra dev --frozen
+npm --prefix web ci
+sh scripts/start_demo.sh
+```
+
+#### 持久化演示 / 真实模型展示模式
+
+```bash
+# 持久化演示（Fake 模型 + Docker PostgreSQL / Redis / Qdrant）
 USER_TIMEZONE=Asia/Shanghai sh scripts/start_demo.sh --mode persistent --api-port 8005 --web-port 5177 --mcp-port 8011
 ```
 
-Windows 可执行 `.venv\Scripts\python.exe scripts/demo_launcher.py --mode persistent --foreground`；业务数据、Checkpoint 与事件保存至 PostgreSQL/Redis/Qdrant。
-
-#### 2. 真实模型求职展示模式（Qwen + BGE + Streamable HTTP）
-
 ```powershell
-Copy-Item .env.showcase.example .env
-# 编辑 .env，填写 MODEL_API_KEY 与随机 MCP_INTERNAL_TOKEN
+# 真实模型求职展示模式（Qwen + BGE + Streamable HTTP，需先配置 .env.showcase.example）
 .\scripts\start_showcase.ps1
-# 停止
 .\scripts\stop_showcase.ps1
 ```
 
-可通过 `.venv/bin/python scripts/verify_showcase.py --probe-only` 单独探活模型接口权限。
-
-#### 3. 手动开发启动
+#### 手动开发调试
 
 ```powershell
-# 终端 1：API
 .\.venv\Scripts\python.exe -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
-
-# 终端 2：独立 Worker（PostgreSQL 持久化模式需要）
 APP_MODE=docker .\.venv\Scripts\python.exe -m nutripilot.worker
-
-# 终端 3：前端开发服务器
 npm --prefix web run dev -- --host 127.0.0.1 --port 5173
 ```
 
-#### 4. 持久会话与并发机制
-
-- 独立聊天 Worker 默认支持**全局并发 4、每用户并发 3、同会话串行 1**（每用户最多 20 个未结束排队任务）；
-- 浏览器只负责提交任务与订阅 SSE 事件，切页、切会话、刷新或短时断网均不取消服务端生成，Worker 崩溃重启后从已落盘节点边界恢复；
-- 高风险写入必须校验用户身份、预览版本及幂等键，已完成的数据写入不会被「停止生成」撤销。
-
 </details>
 
----
-
-## 🧪 质量检查与评测基线
+## 开发与测试
 
 ```powershell
-# 后端代码检查与类型检查
+# 后端代码规范、静态类型检查与单元测试
 .\.venv\Scripts\python.exe -m ruff check src apps tests scripts migrations
 .\.venv\Scripts\python.exe -m mypy -p nutripilot -p apps
 .\.venv\Scripts\python.exe -m pytest --cov=nutripilot --cov=apps
@@ -188,36 +204,24 @@ npm --prefix web run dev -- --host 127.0.0.1 --port 5173
 npm --prefix web run typecheck
 npm --prefix web run build
 
-# Fake 模型离线回归基线（60/60，仅验证流程、工具契约与安全规则）
+# 离线回归基线（60 个固定场景，校验编排流程、工具契约与安全门禁）
 .\.venv\Scripts\python.exe -m nutripilot.evaluation.cli --label fake-model-baseline-v2
 ```
 
 > [!NOTE]
-> Fake 模型回归（`60/60`）仅验证固定场景的编排流程、工具契约与安全规则，**不等同于真实大模型准确率**；真实模型评测需单独在真实环境运行并记录模型名、Prompt 版本、Token 与延迟数据。
+> `fake-model-baseline-v2` 使用确定性 `FakeModelGateway` 运行，仅用于回归测试流程、工具白名单与安全拦截逻辑，不代表真实大模型的端到端准确率。
 
----
+## 文档
 
-## 📚 文档索引
+- **项目概览**：[当前项目状态与验收记录](CURRENT_STATUS.md) · [协作约定与项目边界](AGENTS.md) · [系统总体设计与实现方案](项目设计与实现方案.md) · [食物与菜谱种子库说明](data/README.md)
+- **饮食管理**：[实施基线](docs/diet-management-implementation-spec-2026-11-11.md) · [验收矩阵](docs/diet-management-acceptance-2026-11-12.md) · [运维与备份恢复](docs/diet-operations-2026-11-12.md)
+- **私人食谱**：[设计文档](docs/personal-recipes-design-2026-11-30.md) · [验收记录](docs/personal-recipes-acceptance-2026-11-30.md)
+- **长期画像与记忆**：[设计文档](docs/profile-memory-management-design-2026-12-07.md) · [验收记录](docs/profile-memory-management-acceptance-2026-12-07.md)
+- **只读扩展**：[联网研究、只读 MCP 与子代理设计](docs/web-research-mcp-subagents-design-2026-12-08.md) · [验收记录](docs/web-research-mcp-subagents-acceptance-2026-12-15.md)
+- **会话机制与专项评测**：[持久 Worker 与 SSE 改造](docs/chat-durable-execution-2026-10-30.md) · [Qwen 真实样本验收](docs/qwen-catalog-validation-2026-10-29.md) · [做法查询修复验收](docs/recipe-chat-fix-2026-10-30.md)
 
-| 文档 | 内容摘要 |
-| :--- | :--- |
-| [CURRENT_STATUS.md](CURRENT_STATUS.md) | 各阶段交付进度、最新实测结果、未覆盖边界与下一步计划 |
-| [AGENTS.md](AGENTS.md) | 仓库协作规范、技术栈边界与数据/安全开发准则 |
-| [项目设计与实现方案.md](项目设计与实现方案.md) | 系统总体设计基线 |
-| [data/README.md](data/README.md) | 7,802 条食材营养记录（USDA / 日本成分表等）与 100 道来源菜谱说明 |
-| [实施基线](docs/diet-management-implementation-spec-2026-11-11.md) · [验收矩阵](docs/diet-management-acceptance-2026-11-12.md) | 饮食管理功能契约、工作包分解与本地验收证据 |
-| [饮食运维与备份恢复](docs/diet-operations-2026-11-12.md) | `scripts/backup_diet.py` 备份与恢复操作条件 |
-| [私人食谱设计](docs/personal-recipes-design-2026-11-30.md) · [验收记录](docs/personal-recipes-acceptance-2026-11-30.md) | 个人食谱/食材独立归属与安全合规校验 |
-| [长期画像与记忆设计](docs/profile-memory-management-design-2026-12-07.md) · [验收记录](docs/profile-memory-management-acceptance-2026-12-07.md) | 并发版本、字段溯源、长期记忆与遗忘/擦除边界 |
-| [联网研究与 MCP/子代理设计](docs/web-research-mcp-subagents-design-2026-12-08.md) · [验收记录](docs/web-research-mcp-subagents-acceptance-2026-12-15.md) | 外部只读 MCP 两层门禁、加密存储与子代理隔离机制 |
-| [持久会话改造记录](docs/chat-durable-execution-2026-10-30.md) | 独立 Worker、SSE 重放与节点级恢复设计 |
-| [真实模型验收](docs/qwen-catalog-validation-2026-10-29.md) · [做法查询验收](docs/recipe-chat-fix-2026-10-30.md) | Qwen + BGE 真实小样本功能回归记录 |
+## 使用边界
 
----
-
-## 🛡️ 安全与诚实边界
-
-- **非医疗声明**：本产品仅提供一般性日常饮食决策与营养参考信息，**不提供疾病诊断、医疗处方或临床治疗建议**。
-- **可追溯与不编造**：营养数值、过敏原、食材与份量必须标明出处或标注「未知/估算」；不将模型或照片估算标为已验证，也不推断或混淆「用户个人过敏原」与「食品自身过敏原」。
-- **种子库定位**：内置菜谱与食材库用于日常参考与系统验证，属于小规模可人工审查语料，而非商业级全量食品库；复用菜谱时强制保留来源与授权标注。
-- **架构收敛**：坚持以 LangGraph 作为唯一多智能体编排器，避免无必要地拆分微服务或引入冗余框架依赖；正式多用户账号体系上线前，生产环境必须通过 `API_ACCESS_TOKENS` 进行强鉴权隔离。
+- 本项目仅面向日常饮食决策与饮食记录参考，不提供疾病诊断、临床营养治疗或医疗处方。
+- 营养数值、份量与过敏原严格标注来源与估算状态；「用户个人过敏原」与「食品自身过敏原」独立记录，互不推断。
+- 内置食物与菜谱数据仅作小规模可审查种子库使用，复用第三方菜谱时强制保留原始来源与授权说明。
