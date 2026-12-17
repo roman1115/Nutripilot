@@ -75,6 +75,7 @@ export function ChatView({
   onOpenSettings,
 }: ChatViewProps) {
   const [threadId, setThreadId] = useState(getInitialThreadId);
+  const [freshThreadId, setFreshThreadId] = useState<string | null>(null);
   useEffect(() => {
     const url = new URL(window.location.href);
     url.searchParams.set("thread", threadId);
@@ -82,16 +83,20 @@ export function ChatView({
     sessionStorage.setItem("nutripilot.threadId", threadId);
   }, [threadId]);
 
-  const select = (id: string) => {
+  const select = (id: string, options?: { fresh?: boolean }) => {
     const url = new URL(window.location.href);
     url.searchParams.set("thread", id);
     window.history.pushState({}, "", url);
     sessionStorage.setItem("nutripilot.threadId", id);
+    setFreshThreadId(options?.fresh ? id : null);
     setThreadId(id);
   };
 
   useEffect(() => {
-    const navigate = () => setThreadId(getInitialThreadId());
+    const navigate = () => {
+      setFreshThreadId(null);
+      setThreadId(getInitialThreadId());
+    };
     window.addEventListener("popstate", navigate);
     return () => window.removeEventListener("popstate", navigate);
   }, []);
@@ -100,6 +105,7 @@ export function ChatView({
     <ChatSession
       key={threadId}
       threadId={threadId}
+      skipInitialRestore={freshThreadId === threadId}
       select={select}
       active={active}
       connection={connection}
@@ -113,6 +119,7 @@ export function ChatView({
 
 function ChatSession({
   threadId,
+  skipInitialRestore = false,
   select,
   active,
   connection,
@@ -120,7 +127,11 @@ function ChatSession({
   onTraceDiscovered,
   onOpenTrace,
   onOpenSettings,
-}: ChatViewProps & { threadId: string; select: (id: string) => void }) {
+}: ChatViewProps & {
+  threadId: string;
+  skipInitialRestore?: boolean;
+  select: (id: string, options?: { fresh?: boolean }) => void;
+}) {
   const userId = sessionStorage.getItem("nutripilot.userId") || "1";
   const draftKey = `nutripilot.draft.${userId}.${threadId}`;
   const optionsKey = `nutripilot.runOptions.${userId}`;
@@ -180,7 +191,7 @@ function ChatSession({
 
   const [restoring, setRestoring] = useState(false);
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
-  const restoredThreadRef = useRef<string | null>(null);
+  const restoredThreadRef = useRef<string | null>(skipInitialRestore ? threadId : null);
   const [activePhase, setActivePhase] = useState("等待请求");
   const abortRef = useRef<AbortController | null>(null);
   const currentRunRef = useRef<string | null>(null);
@@ -1027,7 +1038,7 @@ function ChatSession({
   };
 
   const startNewThread = () => {
-    select(crypto.randomUUID());
+    select(crypto.randomUUID(), { fresh: true });
     if (!window.matchMedia("(min-width: 1100px)").matches) setHistoryOpen(false);
   };
 
@@ -1104,7 +1115,11 @@ function ChatSession({
     connection !== "online" || isSending || restoring || confirmationBusy;
 
   return (
-    <div className={`chat-layout${historyOpen ? " has-history" : ""}`} hidden={!active}>
+    <div
+      className={`chat-layout${historyOpen ? " has-history" : ""}`}
+      data-thread-id={threadId}
+      hidden={!active}
+    >
       <ChatHistorySidebar
         open={historyOpen}
         threadId={threadId}

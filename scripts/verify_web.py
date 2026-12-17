@@ -40,6 +40,20 @@ def ensure_developer_mode(page: Page, enabled: bool = True) -> None:
     expect(switch).to_have_attribute("aria-checked", "true" if enabled else "false")
 
 
+def start_new_chat(page: Page) -> None:
+    """Click new chat and wait for the fresh ChatSession DOM subtree to commit."""
+    chat_layout = page.locator(".chat-layout")
+    previous_thread = chat_layout.get_attribute("data-thread-id")
+    page.get_by_role("button", name="新对话", exact=True).click()
+    if previous_thread:
+        expect(chat_layout).not_to_have_attribute("data-thread-id", previous_thread)
+    expect(page.locator(".message-user")).to_have_count(0)
+    expect(page.locator(".message-assistant")).to_have_count(0)
+    composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
+    expect(composer).to_be_enabled()
+    expect(composer).to_have_value("")
+
+
 def verify_chat_navigation(page: Page) -> list[str]:
     """Hold the stream open so navigation cannot pass by finishing too quickly."""
     streams: list[Route] = []
@@ -89,8 +103,7 @@ def verify_chat_navigation(page: Page) -> list[str]:
     try:
         ensure_developer_mode(page, True)
         navigate_view(page, "对话")
-        page.get_by_role("button", name="新对话", exact=True).click()
-        expect(composer).to_be_enabled()
+        start_new_chat(page)
         composer.fill("页面切换回归")
         page.get_by_role("button", name="发送消息", exact=True).click()
         expect(page.get_by_role("button", name="停止生成")).to_be_visible()
@@ -264,7 +277,7 @@ def verify_streaming_markdown(page: Page, output_dir: Path) -> list[str]:
     page.route(f"**/api/v1/runs/{run_id}/events?after=*", stream_events)
     try:
         navigate_view(page, "对话")
-        page.get_by_role("button", name="新对话", exact=True).click()
+        start_new_chat(page)
         composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
         composer.fill("流式与Markdown回归")
         page.get_by_role("button", name="发送消息", exact=True).click()
@@ -387,7 +400,7 @@ def main() -> None:
             checks.append("trace can be opened once developer mode is enabled")
             ensure_developer_mode(page, False)
             navigate_view(page, "对话")
-            page.get_by_role("button", name="新对话", exact=True).click()
+            start_new_chat(page)
             page.get_by_role("textbox", name="发送给 NutriPilot 的消息").fill(
                 "糖拌西红柿有多少热量？"
             )
@@ -418,7 +431,7 @@ def main() -> None:
             history.locator(".conversation-item").click()
             expect(page.locator(".meal-result").first).to_be_visible()
             checks.append("history search and conversation switching restore recommendations")
-            page.get_by_role("button", name="新对话", exact=True).click()
+            start_new_chat(page)
             page.get_by_role("textbox", name="发送给 NutriPilot 的消息").fill(
                 "制定一日三餐饮食计划，每日1500千卡，每天蛋白质至少80克。没有口味菜系和食材限制。"
             )
@@ -515,7 +528,7 @@ def main() -> None:
             close_activity = page.get_by_role("button", name="关闭执行过程", exact=True)
             if close_activity.is_visible():
                 close_activity.click()
-            page.get_by_role("button", name="新对话", exact=True).click()
+            start_new_chat(page)
             page.screenshot(path=str(args.output_dir / "welcome.png"), full_page=True)
             for size in ((1440, 1000), (1024, 768), (768, 1024), (390, 844), (320, 740)):
                 page.set_viewport_size({"width": size[0], "height": size[1]})

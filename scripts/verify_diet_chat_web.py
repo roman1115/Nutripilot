@@ -5,11 +5,25 @@ import json
 from functools import partial
 from pathlib import Path
 
-from playwright.sync_api import APIRequestContext, Error, expect, sync_playwright
+from playwright.sync_api import APIRequestContext, Error, Page, expect, sync_playwright
 
 
 def record_error(errors: list[str], error: Error) -> None:
     errors.append(str(error))
+
+
+def start_new_chat(page: Page) -> None:
+    """Click new chat and wait for the fresh ChatSession DOM subtree to commit."""
+    chat_layout = page.locator(".chat-layout")
+    previous_thread = chat_layout.get_attribute("data-thread-id")
+    page.get_by_role("button", name="新对话", exact=True).click()
+    if previous_thread:
+        expect(chat_layout).not_to_have_attribute("data-thread-id", previous_thread)
+    expect(page.locator(".message-user")).to_have_count(0)
+    expect(page.locator(".message-assistant")).to_have_count(0)
+    composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
+    expect(composer).to_be_enabled()
+    expect(composer).to_have_value("")
 
 
 def record_count(client: APIRequestContext, url: str) -> int:
@@ -65,7 +79,7 @@ def main() -> None:
                     composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
                     for method in ("button", "natural"):
                         before = count_records()
-                        page.get_by_role("button", name="新对话", exact=True).click()
+                        start_new_chat(page)
                         composer.fill("帮我记：我今天午餐吃了苹果，重量不知道")
                         page.get_by_role("button", name="发送消息", exact=True).click()
                         confirm = page.get_by_role("button", name="确认执行", exact=True)

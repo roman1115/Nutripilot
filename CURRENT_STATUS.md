@@ -1,5 +1,18 @@
 # NutriPilot 当前状态
 
+## 修复新建对话切换竞态与多余快照请求（2026-12-17）
+
+针对 GitHub PR #3 合并前 `ci / browser (pull_request)` 在 `verify_web.py` 点击「新对话」后偶发出现发送按钮保持禁用、30s 超时的问题（注：`develop` push 与 PR #3 合并后 `main` CI 3/3 均已通过），已完成根因修复与回归加固：
+- **前端新会话挂载竞态修复（[ChatView.tsx](web/src/features/chat/ChatView.tsx)）**：
+  - 点击「新对话」新建空白会话时通过 `freshThreadId` / `skipInitialRestore` 跳过首次注定返回 404 的 `getChatSnapshot` 请求，消除输入框短暂闪烁 `disabled` 的状态窗口；切换回历史会话、刷新页面、浏览器前进/后退及手动「彻底擦除」后仍正常从快照恢复。
+  - 为 `.chat-layout` 容器补充 `data-thread-id` 属性，显式反映当前已提交挂载的会话线程。
+- **浏览器回归脚本加固**：在 [verify_web.py](scripts/verify_web.py)、[verify_diet_chat_web.py](scripts/verify_diet_chat_web.py) 与 [verify_profile_memory_web.py](scripts/verify_profile_memory_web.py) 中统一使用 `start_new_chat(page)` 等待 `data-thread-id` 切换、旧消息清空且输入框启用/置空后再输入。
+- **本地实测结果（2026-12-17）**：
+  - 容器内 `npm run build`（`tsc -b && vite build`，`1834 modules transformed`）：0 错误通过。
+  - `ruff check scripts/verify_web.py scripts/verify_diet_chat_web.py scripts/verify_profile_memory_web.py`：`All checks passed!`。
+  - 隔离 Docker 演示栈（`APP_MODE=demo`、`MODEL_PROVIDER=fake`、`MCP_ENABLED=true`）连续运行 2 轮 `verify_web.py`（17/17 项全部通过，`page_errors: []`）与 1 轮 `verify_profile_memory_web.py`（1440×900 与 390×844 各 9/9 项通过，`page_errors: []`）。
+  - **未覆盖边界**：[verify_diet_chat_web.py](scripts/verify_diet_chat_web.py) 已完成 `ruff check` 与同步加固，尚未在本次单独端到端拉起运行。
+
 ## 前端信息架构重整与抽屉表单重构验收通过（2026-12-17）
 
 针对顶栏/设置归类不清、以及「新增只读 MCP / 新建自定义子代理」等点开式编辑页偏简陋的问题，已完成信息架构拆分、统一抽屉组件体系重构与 E2E 回归验收：
