@@ -3,7 +3,6 @@ import {
   BookmarkCheck,
   Check,
   Edit3,
-  LoaderCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -90,7 +89,11 @@ function ProvenanceMeta({
   );
 }
 
-export function ProfileView({ connection }: { connection: ConnectionState }) {
+export function ProfileView({
+  connection,
+}: {
+  connection: ConnectionState;
+}) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [baseline, setBaseline] = useState<UserProfile | null>(null);
   const [memories, setMemories] = useState<UserMemory[]>([]);
@@ -267,7 +270,7 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
     try {
       await deleteUserMemory(item.id, item.version);
       await loadMemories(showDeletedMemories);
-      setMemoryNotice("长期记忆已移入已删除列表，可在「数据管理」中永久清除。");
+      setMemoryNotice("长期记忆已移入已删除列表，可在「设置 → 数据与隐私」中永久清除。");
     } catch (caught) {
       setMemoryError(caught instanceof Error ? caught.message : "删除长期记忆失败");
     } finally {
@@ -312,7 +315,7 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
       <PageHeader
         eyebrow="Preference memory"
         title="饮食偏好与记忆"
-        description="查看字段修改来源与并发版本，管理烹饪习惯与厨房设备等长期记忆，或恢复曾屏蔽的菜品。"
+        description="查看字段修改来源与并发版本，维护过敏原、口味忌口、长期烹饪习惯与菜品反馈。"
         action={
           <button
             className="button button-secondary"
@@ -326,7 +329,8 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
         }
       />
 
-      {error ? <ErrorNotice message={error} /> : null}
+      <>
+          {error ? <ErrorNotice message={error} /> : null}
       {conflictNotice ? (
         <div className="notice notice-warning profile-conflict-notice" role="alert">
           <ShieldAlert size={18} />
@@ -366,6 +370,33 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
               if (isDirty) setReviewOpen(true);
             }}
           >
+            <section className="profile-overview-bar" aria-label="偏好档案概览">
+              <div className="profile-overview-identity">
+                <span className="profile-overview-avatar" aria-hidden="true">
+                  <UserRound size={20} />
+                </span>
+                <div>
+                  <strong>{profile.displayName || "未设置称呼"}</strong>
+                  <div className="profile-overview-meta">
+                    {profile.location ? <span>{profile.location}</span> : null}
+                    <span>档案 v{profile.profileVersion ?? 1}</span>
+                    <span>安全 v{profile.safetyVersion ?? 1}</span>
+                  </div>
+                </div>
+              </div>
+              <div className="profile-overview-pills">
+                <span className={`status-badge ${profile.allergens.length ? "status-error" : "status-neutral"}`}>
+                  {profile.allergens.length ? `已登记 ${profile.allergens.length} 项过敏原` : "未登记过敏原"}
+                </span>
+                <span className="status-badge status-neutral">
+                  长期记忆 {activeMemoryCount}/50
+                </span>
+                <a className="profile-overview-link" href="?diet_section=targets#diet">
+                  管理营养目标
+                </a>
+              </div>
+            </section>
+
             <section className="form-section identity-section">
               <div className="section-heading">
                 <div className="section-icon">
@@ -407,7 +438,9 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
                 <div className="field field-block">
                   <label className="field field-block">
                     <span>每日热量目标（kcal）</span>
-                    <output>{profile.dailyCalorieTarget ?? "未设置或为区间目标"}</output>
+                    <output className="profile-readonly-output">
+                      {profile.dailyCalorieTarget ?? "未设置或为区间目标"}
+                    </output>
                   </label>
                   <span className="field-provenance">
                     <a href="?diet_section=targets#diet">营养目标与生效时间线</a>
@@ -415,7 +448,9 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
                 </div>
                 <label className="field field-block">
                   <span>每日蛋白质目标（g）</span>
-                  <output>{profile.dailyProteinTarget ?? "未设置或为区间目标"}</output>
+                  <output className="profile-readonly-output">
+                    {profile.dailyProteinTarget ?? "未设置或为区间目标"}
+                  </output>
                 </label>
                 <div className="field field-block">
                   <label className="field field-block">
@@ -500,11 +535,13 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
               </div>
             </section>
 
-            <div className="form-footer">
+            <div className={`form-footer${isDirty ? " is-dirty" : ""}`}>
               <p>
-                {profile.updatedAt
-                  ? `上次更新于 ${formatDate(profile.updatedAt)} · 版本 v${profile.profileVersion ?? 1}`
-                  : "尚无更新记录"}
+                {isDirty
+                  ? `有 ${changedFields.length} 项未保存更改：${changedFields.join("、")}`
+                  : profile.updatedAt
+                    ? `上次更新于 ${formatDate(profile.updatedAt)} · 版本 v${profile.profileVersion ?? 1}`
+                    : "尚无更新记录"}
               </p>
               <div>
                 <button
@@ -616,7 +653,9 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
             </div>
 
             {filteredMemories.length === 0 ? (
-              <p className="muted">当前筛选下暂无长期记忆条目。</p>
+              <div className="profile-inline-empty">
+                <p className="muted">当前筛选下暂无长期记忆条目。</p>
+              </div>
             ) : (
               <ul className="memory-list">
                 {filteredMemories.map((item) => (
@@ -751,7 +790,9 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
             </div>
             {feedbackError ? <ErrorNotice message={feedbackError} /> : null}
             {feedbacks.length === 0 ? (
-              <p className="muted">暂无菜品反馈记录。</p>
+              <div className="profile-inline-empty">
+                <p className="muted">暂无菜品反馈记录。</p>
+              </div>
             ) : (
               <ul className="feedback-list">
                 {feedbacks.map((item) => (
@@ -854,13 +895,14 @@ export function ProfileView({ connection }: { connection: ConnectionState }) {
                 onClick={() => void submit()}
                 disabled={saving}
               >
-                {saving ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}
+                {saving ? <RefreshCw className="spin" size={16} /> : <Check size={16} />}
                 确认保存
               </button>
             </div>
           </section>
         </div>
       ) : null}
+      </>
     </div>
   );
 }

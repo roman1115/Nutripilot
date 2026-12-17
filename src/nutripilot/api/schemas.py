@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from nutripilot.agent.planning import candidate_meals_from_results
 from nutripilot.agent.state import AgentState
+from nutripilot.domain.extensions import RunOptions
 from nutripilot.domain.models import FinalResponse
 from nutripilot.evaluation.models import EvalCase, EvalReport
 from nutripilot.tools.local.models import ProfileOperation, UpdateUserProfileArgs
@@ -18,11 +19,13 @@ class ChatRequest(BaseModel):
     user_id: int = Field(default=1, gt=0)
     thread_id: str | None = None
     request_id: str | None = Field(default=None, min_length=1, max_length=100)
+    run_options: RunOptions | None = None
 
 
 class RunRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4_000, pattern=r"\S")
     request_id: str = Field(min_length=1, max_length=100)
+    run_options: RunOptions | None = None
 
 
 class RunConfirmationRequest(BaseModel):

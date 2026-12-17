@@ -17,6 +17,7 @@ from nutripilot.application.chat_service import (
     InvalidConfirmationStateError,
 )
 from nutripilot.application.history import ConversationMessage, ThreadTurnOverview
+from nutripilot.domain.extensions import RunOptions
 from nutripilot.infrastructure.chat_tasks import TERMINAL, ChatTaskStore
 
 logger = logging.getLogger(__name__)
@@ -160,19 +161,32 @@ class ChatRunService:
         confirmation_id: str | None = None,
         preview_version: int | None = None,
         content_hash: str | None = None,
+        run_options: RunOptions | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         kind = "chat" if approved is None else "confirmation"
-        request_hash = self.store.request_hash(
-            {
-                "thread": thread_id,
-                "message": message.strip(),
-                "kind": kind,
-                "approved": approved,
-                "confirmation_id": confirmation_id,
-                "preview_version": preview_version,
-                "content_hash": content_hash,
-            }
+        normalized_options = (
+            run_options
+            if isinstance(run_options, RunOptions)
+            else RunOptions.model_validate(run_options or {})
         )
+        options_payload = normalized_options.model_dump(mode="json")
+        has_custom_options = (
+            normalized_options.web_research_mode != "off"
+            or bool(normalized_options.enabled_mcp_tools)
+            or bool(normalized_options.enabled_subagents)
+        )
+        hash_body: dict[str, Any] = {
+            "thread": thread_id,
+            "message": message.strip(),
+            "kind": kind,
+            "approved": approved,
+            "confirmation_id": confirmation_id,
+            "preview_version": preview_version,
+            "content_hash": content_hash,
+        }
+        if has_custom_options:
+            hash_body["run_options"] = options_payload
+        request_hash = self.store.request_hash(hash_body)
         existing = await asyncio.to_thread(
             self.store.find_request, user_id, request_key, request_hash
         )
@@ -181,7 +195,11 @@ class ChatRunService:
         run_id = str(uuid4())
         if approved is None:
             state, _ = await self.chat._prepare_turn(
-                user_id=user_id, thread_id=thread_id, message=message, persist=False
+                user_id=user_id,
+                thread_id=thread_id,
+                message=message,
+                persist=False,
+                run_options=normalized_options,
             )
             history = ConversationMessage(
                 id=f"{state['turn_id']}:user", role="user", content=message.strip()
@@ -233,6 +251,7 @@ class ChatRunService:
             kind=kind,
             message=history,
             max_queued=self.max_queued,
+            run_options=options_payload if approved is None else None,
         )
         if approved is None and self.chat.memory_indexer is not None:
             self.chat.memory_indexer.schedule_index_messages(user_id, thread_id, [history])

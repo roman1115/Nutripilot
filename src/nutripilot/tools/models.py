@@ -197,6 +197,9 @@ class ToolDefinition:
     source: str = "local"
     idempotency_backend: Literal["redis", "database"] = "redis"
     private_arguments: bool = False
+    json_schema_override: dict[str, Any] | None = None
 
     def json_schema(self) -> dict[str, Any]:
+        if self.json_schema_override is not None:
+            return dict(self.json_schema_override)
         return self.arguments_model.model_json_schema()

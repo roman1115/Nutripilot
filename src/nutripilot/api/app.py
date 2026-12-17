@@ -19,6 +19,7 @@ from nutripilot.agent.state import AgentState
 from nutripilot.api.access import AccessMiddleware
 from nutripilot.api.diet import DietHTTPMiddleware, register_diet_errors
 from nutripilot.api.diet import router as diet_router
+from nutripilot.api.extensions import router as extensions_router
 from nutripilot.api.schemas import (
     ChatRequest,
     ChatResponse,
@@ -102,6 +103,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
     )
     app.state.container = container or build_container()
     app.include_router(diet_router)
+    app.include_router(extensions_router)
     register_diet_errors(app)
     app.add_middleware(AccessMiddleware, settings=app.state.container.settings)
     app.add_middleware(DietHTTPMiddleware)
@@ -156,6 +158,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                 thread_id=thread_id,
                 message=payload.message,
                 request_key=payload.request_id,
+                run_options=payload.run_options,
             )
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -290,6 +293,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     message=payload.message,
                     thread_id=payload.thread_id or str(uuid4()),
                     request_key=payload.request_id or str(uuid4()),
+                    run_options=payload.run_options,
                 )
                 state = await container.chat_runs.wait(run, payload.user_id)
             else:
@@ -297,6 +301,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     user_id=payload.user_id,
                     message=payload.message,
                     thread_id=payload.thread_id,
+                    run_options=payload.run_options,
                 )
         except ThreadNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -423,6 +428,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     message=payload.message,
                     thread_id=payload.thread_id or str(uuid4()),
                     request_key=payload.request_id or str(uuid4()),
+                    run_options=payload.run_options,
                 )
             except ThreadNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="Thread not found") from exc
@@ -449,6 +455,7 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     user_id=payload.user_id,
                     message=payload.message,
                     thread_id=payload.thread_id,
+                    run_options=payload.run_options,
                 ):
                     if event_type == "completed":
                         state = cast("AgentState", data)

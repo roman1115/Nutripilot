@@ -132,7 +132,10 @@ class DietHTTPMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
         if scope["type"] != "http" or not (
-            path == "/api/v1/diet" or path.startswith("/api/v1/diet/")
+            path == "/api/v1/diet"
+            or path.startswith("/api/v1/diet/")
+            or path == "/api/v1/extensions"
+            or path.startswith("/api/v1/extensions/")
         ):
             await self.app(scope, receive, send)
             return
@@ -262,7 +265,11 @@ def privacy(
     parser: DietParsingService = Depends(parsing),
     active: ApplicationContainer = Depends(container),
 ) -> DietPrivacyService:
-    return DietPrivacyService(parser, data_store=active.data_store or parser.data_store)
+    return DietPrivacyService(
+        parser,
+        data_store=active.data_store or parser.data_store,
+        extensions_store=active.extensions_store,
+    )
 
 
 def public_job(job: BackgroundJob) -> dict[str, Any]:

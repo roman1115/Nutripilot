@@ -1,5 +1,130 @@
 # NutriPilot 当前状态
 
+## 前端信息架构重整与抽屉表单重构验收通过（2026-12-17）
+
+针对顶栏/设置归类不清、以及「新增只读 MCP / 新建自定义子代理」等点开式编辑页偏简陋的问题，已完成信息架构拆分、统一抽屉组件体系重构与 E2E 回归验收：
+- **独立「设置中心」（`#settings`）**：在顶栏右上角新增 ⚙️「设置」入口，新增双栏/移动端横向导航的 [SettingsView.tsx](web/src/features/settings/SettingsView.tsx) 与 [settings.css](web/src/features/settings/settings.css)，将原分散在各处的系统能力统一收口为 4 个分区：
+  - **常规与时区**：升级 [DietSettings.tsx](web/src/features/diet/DietSettings.tsx) 为正式表单卡片，展示当前记餐日期锚点与智能解析能力状态；
+  - **MCP 与子代理**：将原位于「饮食偏好」的 [ExtensionsPanel.tsx](web/src/features/settings/ExtensionsPanel.tsx) 迁入设置中心，并补充美观的空状态卡片与引导操作；
+  - **数据与隐私**：将原位于「饮食记录」第 4 个标签的 [DataManagement.tsx](web/src/features/diet/DataManagement.tsx) 迁入设置中心，支持自定义导出与回收站日期区间（默认最近 7 天）；
+  - **开发者选项**：将原位于「饮食偏好」底部的开发者模式 `Switch` 及调用链/评估快捷入口迁入此处。
+- **统一右侧滑出宽抽屉（Slide-over Drawer）与分区表单卡片**：新增通用 [Drawer.tsx](web/src/components/ui/Drawer.tsx)（`Drawer` + `FormCard`）并在 [components.css](web/src/styles/components.css) 定义粘性顶底栏、步骤数字卡片 `.ui-form-card`、分段快选 `.ui-segmented` 与字数计数 `.ui-char-count` 样式；
+  - 彻底改造 [ExtensionsPanel.tsx](web/src/features/settings/ExtensionsPanel.tsx) 的「新增/编辑只读 MCP」与「新建/编辑自定义子代理」为右侧宽抽屉 + 3 卡结构（含 `Switch`、超时预设、步数快选、常用模板一键填入、工具搜索筛选与高亮卡片）；
+  - 同步将 6 个高频点开式饮食/食谱编辑 `<dialog>`（[IntakeEditor.tsx](web/src/features/diet/IntakeEditor.tsx)、[PersonalRecipeEditor.tsx](web/src/features/diet/PersonalRecipeEditor.tsx)、[PersonalFoodsView.tsx](web/src/features/diet/PersonalFoodsView.tsx) 中 `FoodEditor`、[TargetsEditor.tsx](web/src/features/diet/TargetsEditor.tsx)、[ParseIntake.tsx](web/src/features/diet/ParseIntake.tsx)、[CatalogAdaptDialog.tsx](web/src/features/diet/CatalogAdaptDialog.tsx)）全面升级为统一右侧滑出抽屉与步骤卡片。
+- **各核心页面聚焦与布局精简**：
+  - [ProfileView.tsx](web/src/features/profile/ProfileView.tsx)：移除扩展 Tab 与开发者区块，回归纯粹的个人饮食偏好、过敏原、长期记忆与菜品反馈；
+  - [DietView.tsx](web/src/features/diet/DietView.tsx)：子标签精简为「记录与分析」与「目标管理」，工具栏右侧保留直达「设置 → 常规与时区」的时区胶囊；
+  - [PersonalRecipesView.tsx](web/src/features/diet/PersonalRecipesView.tsx)：顶部新增「全部食谱 / 个人食物」二级切换，实现食谱与食材的统一管理；
+  - [PlanWeekView.tsx](web/src/features/diet/PlanWeekView.tsx) 与 [diet.css](web/src/features/diet/diet.css)：合并原 5 层顶部工具条为 2 层紧凑控制条与 `.diet-plan-control-card`，释放首屏餐单空间；
+  - [ChatView.tsx](web/src/features/chat/ChatView.tsx)、[ChatHistorySidebar.tsx](web/src/features/chat/ChatHistorySidebar.tsx)、[chat.css](web/src/features/chat/chat.css) 与 [ChatComposer.tsx](web/src/features/chat/ChatComposer.tsx)：将通栏「新对话」按钮移至左侧历史会话栏「搜索对话」输入框正上方（收起侧栏或移动端默认收起时仍在右上角工具栏保留入口），且「扩展与子代理」保留且跳转改指向「设置 → MCP 与子代理」，右上角「执行过程」抽屉改为仅开启开发者模式时显示；
+  - [layout.css](web/src/styles/layout.css)：补充 `420px` 以下极窄屏顶栏自适应规则，保证 `320×740` 零横向溢出。
+- **同步 E2E 脚本与实测验证结果（2026-12-17）**：
+  - `npm run build`（`tsc -b && vite build`，`1834 modules transformed`，`dist/assets/index-CGRcBqb5.js` / `dist/assets/index-DNIv2CMn.css`）：0 错误通过；
+  - 针对最新构建镜像实测桌面端（`1440×900`）与移动端（`390×844`）左侧历史栏「新对话」按钮位置、侧栏收起/展开切换与零横向溢出，全部通过并已核查 `chat-new-btn-1440.png`；
+  - （注：下方 8 项隔离容器 Playwright 全量回归与 `tsc -b --pretty false` 为「新对话」位置微调前的同版本前序实测，改动未触及其他视图逻辑。）
+  - `ruff check` 对同步更新的 8 个测试脚本（`verify_web.py`、`verify_extensions_web.py`、`verify_diet_layout.py`、`verify_diet_web.py`、`verify_diet_extended_web.py`、`verify_diet_privacy_web.py`、`verify_personal_recipes_web.py`、`verify_profile_memory_web.py`）：`All checks passed!`；
+  - 隔离 Docker 演示容器（`nutripilot-web:latest` + `nutripilot-api:latest`/`nutripilot-worker:latest`，`APP_MODE=demo`、`MODEL_PROVIDER=fake`、`USER_TIMEZONE=UTC`）端到端实测通过：
+    - 专项新结构与抽屉校验（`verify_refactor_ui.py`，`1440×900` & `390×844`）：`passed: true`、`writes: 0`、`errors: 0`，并完成抽屉与设置中心截图肉眼核查；
+    - [verify_diet_layout.py](scripts/verify_diet_layout.py)（6 视口 `1440`–`320`）：全部 `passed: true`、`writes: 0`；
+    - [verify_web.py](scripts/verify_web.py) `--navigation-only`（`1440×1000`、`390×844`）：7 项全部通过，`page_errors: []`；
+    - [verify_diet_web.py](scripts/verify_diet_web.py)（`1440×900`、`390×844`）：全部通过；
+    - [verify_diet_privacy_web.py](scripts/verify_diet_privacy_web.py)（`1440×900`、`390×844`）：全部通过；
+    - [verify_diet_plan_web.py](scripts/verify_diet_plan_web.py)（`1440×900`、`390×844`）：全部通过；
+    - [verify_personal_recipes_web.py](scripts/verify_personal_recipes_web.py)（`1440×900`、`390×844`）：双视口 11 项全部通过；
+    - [verify_profile_memory_web.py](scripts/verify_profile_memory_web.py)（`1440×900`、`390×844`）：双视口 9 项全部通过；
+    - [verify_conversation_trash.py](scripts/verify_conversation_trash.py)（`1440`/`1024`/`768`/`390`/`320`）：全部通过，`page_errors: []`；
+    - 临时验证容器（`np-r1-*`）与网络（`np-r1-net`）已清理，`docker compose` 本地预览服务 `http://localhost:5173` 已使用最新构建镜像重启并验证 HTTP `200`。
+  - **未覆盖边界**：依赖外部 Streamable HTTP MCP 桩服务的 `verify_extensions_web.py` 与依赖标签识别夹具的 `verify_diet_extended_web.py` 已完成导航/选择器同步与 Ruff 校验，尚未单独拉起外部测试桩运行端到端流程；`verify_web.py` 全量带推荐卡片模式（`MCP_ENABLED=true`）在本次 `MCP_ENABLED=false` 隔离容器中未触发 `.meal-result`（导航切换部分已由 `--navigation-only` 覆盖）。
+
+## 前端全面重构 Phase 5 验收通过（全部 5 期交付完成，2026-12-16）
+
+已完成前端全面重构最终阶段 **Phase 5（饮食偏好 `ProfileView`、开发者工具视觉对齐与全量回归验收）** 实现与隔离容器端到端验收，Phase 1–5 全部完成：
+- **饮食偏好与记忆页优化**：在 [ProfileView.tsx](web/src/features/profile/ProfileView.tsx) 中新增顶部个人偏好概览卡（`.profile-overview-bar`，展示称呼、城市、档案/安全版本、过敏原警示、长期记忆计数与营养目标直达链接）、只读营养目标输出卡（`.profile-readonly-output`）、未保存修改高亮底部栏（`.form-footer.is-dirty`）及长期记忆/反馈空状态卡片（`.profile-inline-empty`）。
+- **暖自然风格全局收口与开发者工具对齐**：全面清理 [styles.css](web/src/styles.css) 中所有残留冷色硬编码并统一为 Phase 1 暖自然设计 Token，提升 [TraceView.tsx](web/src/features/traces/TraceView.tsx)、[EvaluationView.tsx](web/src/features/evaluations/EvaluationView.tsx) 与表单弹窗中过小的 `8px–11px` 辅助字号至 `11px–13px`，并清理重复的 `.access-panel` 与已迁移的 `.meal-result-heading` 残留样式。
+- **全量回归实测结果（隔离 Docker 容器，`APP_MODE=demo` + `USER_TIMEZONE=UTC` + `MODEL_PROVIDER=fake` + `API_RATE_LIMIT_PER_MINUTE=1000`，2026-12-16）**：
+  - `npm run typecheck`（`tsc -b --pretty false`）与 `npm run build`（`tsc -b && vite build`，`1831 modules transformed`，`dist/assets/index-Df8N9NEw.css` `109.65 kB` / `dist/assets/index-CSEpRzjz.js` `537.80 kB`）：0 错误通过。
+  - [verify_diet_layout.py](scripts/verify_diet_layout.py)（`1440×900`、`1024×768`、`768×1024`、`390×844`、`375×812`、`320×740`）：6 视口全部 `passed: true`、`writes: 0`。
+  - [verify_profile_memory_web.py](scripts/verify_profile_memory_web.py)（`1440×900`、`390×844`）：双视口全部 9 项校验通过，`page_errors: []`。
+  - [verify_web.py](scripts/verify_web.py)（`--user-id 1`，覆盖 `1440/1024/768/390/320`）：完整 **17 项**跨视图端到端检查全部通过，`page_errors: []`。
+  - [verify_conversation_trash.py](scripts/verify_conversation_trash.py)（`1440×1000`、`390×844`、`320×740`）：全部通过，`page_errors: []`。
+  - [verify_diet_plan_web.py](scripts/verify_diet_plan_web.py)（`1440×900`、`390×844`）：全部通过，0 `pageerror`。
+  - [verify_personal_recipes_web.py](scripts/verify_personal_recipes_web.py)（`1440×900`、`390×844`）：双视口 11 项全部通过，`page_errors: []`。
+  - Phase 5 专项 Playwright 校验（`PHASE5_EXTRA_CHECKS_PASSED`）：实测 `#profile` 概览卡、修改字段触发 `.form-footer.is-dirty` 与撤销、`MCP 与子代理` Tab、开启开发者模式后进入 `#traces` 回放与 `#evaluations`，以及 `320×740` 下 `#profile` 零横向溢出，0 `pageerror`。
+  - 视觉截图复核：人工审阅 `profile-1440.png`、`profile-390.png`、`profile-320.png`、`traces-1440.png`、`evaluations-1440.png`，无溢出、裁切或可读性问题；临时验证容器、网络、镜像及 `.runtime/p5-*` 目录已全部清理，既有容器与数据库未受影响。
+- **未覆盖边界**：依赖外部 MCP 服务或独立测试宿主的专项脚本（`verify_extensions_web.py`、`verify_durable_web.py`、`verify_diet_extended_web.py`、`verify_diet_chat_web.py`）未在独立单容器假模型演示环境下端到端运行，需在对应专项环境或联调时单独验收。
+
+## 前端全面重构 Phase 4 验收通过（2026-12-16）
+
+已完成前端重构 **Phase 4（周餐单 `PlanWeekView` 与私人食谱库 `PersonalRecipesView` / `PersonalRecipeDetail` 重构）** 实现与隔离容器端到端验收：
+- **周餐单日卡与单日聚焦**：重构 [PlanWeekView.tsx](web/src/features/diet/PlanWeekView.tsx)，将 7 列窄表改为「顶部单日聚焦快切条（`.diet-plan-daybar`）+ 7 张宽敞日卡 + 四餐格」布局（默认展示完整 7 天，点击星期胶囊或「聚焦当日」可切至单日双列视图），新增当日高亮徽标、餐次图标、诚实当日热量汇总胶囊及空槽 `+` 快捷预选餐次。
+- **私人食谱卡片与公共菜谱改编弹窗**：重构 [PersonalRecipesView.tsx](web/src/features/diet/PersonalRecipesView.tsx) 与 [CatalogAdaptDialog.tsx](web/src/features/diet/CatalogAdaptDialog.tsx)，新增结果数量栏、无图食谱暖色角色横幅（`.diet-recipe-card-banner`）、营养指标芯片与底部动作条主次分级，并修复改编弹窗搜索按钮被 `40px` 列宽挤压的布局问题。
+- **私人食谱食谱书双栏详情页**：重构 [PersonalRecipeDetail.tsx](web/src/features/diet/PersonalRecipeDetail.tsx) 为「Hero 头部 + 桌面双栏主体」结构（左侧原料换算清单与带营养素色点估算网格，右侧圆形编号步骤卡与过敏原/来源卡）。
+- **样式与窄屏适配**：在 [diet.css](web/src/features/diet/diet.css) 中重写 `.diet-plan-*`、`.diet-recipe-*` 与 `.diet-adapt-search-row` 样式，并补充 `:has(> .icon-button)` 区分双按钮页与三按钮页头栏（确保周餐单与私人食谱在 `390px` / `320px` 下零挤压和零溢出）。
+- **实测验证结果（隔离 Docker 容器，`APP_MODE=demo` + `USER_TIMEZONE=UTC` + `MODEL_PROVIDER=fake`，2026-12-16）**：
+  - `npm run typecheck`（`tsc -b --pretty false`）与 `npm run build`（`tsc -b && vite build`，`1831 modules transformed`，`dist/assets/index-BAT2c2vd.css` `106.71 kB` / `dist/assets/index-BsspqMqd.js` `536.43 kB`）：0 错误通过。
+  - `scripts/verify_diet_plan_web.py`（`1440×900`、`390×844`）：双视口全部通过，0 `pageerror`、无横向溢出。
+  - `scripts/verify_personal_recipes_web.py`（`1440×900`、`390×844`）：双视口 11 项检查全部通过，`page_errors: []`。
+  - `scripts/verify_web.py --navigation-only`（`1440×1000`、`390×844`）：**7 项通过**，`page_errors: []`。
+  - Phase 4 新增交互专项校验（`PHASE4_EXTRA_CHECKS_PASSED`）：实测 `.diet-plan-daybar` 默认 7 日与单日聚焦切换（`.diet-plan-week.is-focused`）、空餐次 `+` 自动预选对应餐次，以及 `320×740` 下 `#plans` 与 `#recipes` 零横向溢出。
+  - 视觉截图复核：人工审阅 `1440-week-plan.png`、`390-week-plan.png`、`1440-recipes-list.png`、`390-recipes-list.png`、`1440-recipe-detail-2x.png`、`390-recipe-detail-2x.png`，排版均衡、无裁切或错位；临时验证容器、网络、镜像及 `.runtime/p4-*` 目录已全部清理，既有容器与数据库未受影响。
+- **下一步**：征求确认后推进 **Phase 5（饮食偏好 `ProfileView`、开发者工具视觉对齐与全量回归验收）**。
+
+## 前端全面重构 Phase 3 验收通过（2026-12-16）
+
+已完成前端重构 **Phase 3（今日饮食仪表盘、SVG 营养仪表环与高频表单重构）** 实现与隔离容器端到端验收：
+- **SVG 热量环与宏量营养素仪表**：新增 [NutritionGauge.tsx](web/src/features/diet/NutritionGauge.tsx)（`CalorieRingGauge` SVG 热量环与 `MacroProgressBar` 三大宏量进度条），并在 [NutritionOverview.tsx](web/src/features/diet/NutritionOverview.tsx) 中接入当日生效的 `activeTarget`。未知数据、未设目标或周视图下不虚构百分比，区间或部分有依据数据通过独立文案与柔化描边如实区分；完整保留 `.diet-summary .nutrient-calories_kcal strong` 唯一口径、计划对比与周统计明细。
+- **今日饮食仪表盘升级**：在 [DietView.tsx](web/src/features/diet/DietView.tsx) 中计算当日生效营养目标，餐次分组卡增加图标底色容器、诚实热量胶囊（仅对未删除且有依据条目汇总，全未知不展示 0）与餐次快捷补记按钮；日记录状态条增加语义色调，目标时间线转为带生效徽标的指标卡。
+- **高频表单与弹窗简化**：重构 [IntakeEditor.tsx](web/src/features/diet/IntakeEditor.tsx)（将低频「精确时间与时区偏移」折叠入默认收起的 `.diet-advanced-fields`，新增常用克重 `50/100/150/200/300 g` 与份数 `0.5/1/2 份` 快捷芯片，支持按点击餐次预设 `defaultMealType`），并同步优化 [DietPreview.tsx](web/src/features/diet/DietPreview.tsx)、[ParseIntake.tsx](web/src/features/diet/ParseIntake.tsx) 与 [TargetsEditor.tsx](web/src/features/diet/TargetsEditor.tsx) 的信息层次。
+- **暖自然设计 Token 统一**：重写 [diet.css](web/src/features/diet/diet.css)，清除全部残留冷色调硬编码色值，统一使用 Phase 1 暖自然 Token，完成桌面吸顶营养栏、响应式双列/单列切换及 `400px` 以下极窄屏工具栏间距适配。
+- **实测验证结果（隔离 Docker 容器，`APP_MODE=demo` + `USER_TIMEZONE=UTC` + `MODEL_PROVIDER=fake` + `DIET_IMAGE_ENABLED=true`，2026-12-16）**：
+  - `npm run typecheck`（`tsc -b --pretty false`）与 `npm run build`（`tsc -b && vite build`，`1831 modules transformed`，`dist/assets/index-tZXiFg37.css` `98.25 kB` / `dist/assets/index-DzUyj6vt.js` `529.94 kB`）：0 错误通过。
+  - `scripts/verify_diet_layout.py`（`1440×900`、`1024×768`、`768×1024`、`390×844`、`375×812`、`320×740`）：6 视口全部 `passed: true`、`writes: 0`（含 `unknown`/`partial`/`overlap` 合成汇总及全断点零横向溢出）。
+  - `scripts/verify_diet_web.py`（`1440×900`、`390×844`）：双视口全部通过，无 `pageerror` 或横向溢出。
+  - `scripts/verify_diet_privacy_web.py`（`1440×900`、`390×844`）：双视口全部通过（ZIP 导出与永久清除）。
+  - `scripts/verify_web.py --navigation-only`（`1440×1000`、`390×844`）：**7 项通过**，`page_errors: []`。
+  - Phase 3 新增交互专项校验（`PHASE3_EXTRA_CHECKS_PASSED`）：实测 `.diet-ring-progress` 渲染、餐次快捷补记预选餐次、高级时间字段默认折叠与展开、`150 g` 快捷芯片填充，0 `pageerror`。
+  - 视觉截图复核：人工审阅 `1440-records.png`、`390-records.png`、`320-records.png`（最终轮修复 `400px` 以下工具栏间距后复查）、`1440-targets.png`、`1440-preview.png`、`390-preview.png`、`1440-week.png`，无溢出错位；临时验证容器、网络、镜像及 `.runtime/p3-*` 目录已全部清理，既有容器与数据库未受影响。
+- **边界与下一步**：[verify_diet_extended_web.py](scripts/verify_diet_extended_web.py) 在默认独立 `FakeModelGateway` 演示环境下因未注册 `diet_label_parser` 处理器触发后端 `EXECUTION_FAILED`（依赖专用注入假网关夹具），未在本轮单独跑通；下一步征求确认后推进 **Phase 4（周餐单 `PlanWeekView` 与私人食谱库 `PersonalRecipesView` / `PersonalRecipeDetail` 重构）**。
+
+## 前端全面重构 Phase 2 验收通过（2026-12-16）
+
+已完成前端重构 **Phase 2（对话工作台模块化拆分与交互重构）** 实现与隔离容器端到端验收：
+- **对话模块拆分与样式迁移**：将 [ChatView.tsx](web/src/features/chat/ChatView.tsx) 拆分为 [chatUtils.ts](web/src/features/chat/chatUtils.ts)、[ChatHistorySidebar.tsx](web/src/features/chat/ChatHistorySidebar.tsx)、[ChatWelcome.tsx](web/src/features/chat/ChatWelcome.tsx)、[ChatMessageItem.tsx](web/src/features/chat/ChatMessageItem.tsx)、[InlineConfirmationCard.tsx](web/src/features/chat/InlineConfirmationCard.tsx)、[ChatComposer.tsx](web/src/features/chat/ChatComposer.tsx)、[ChatDrawers.tsx](web/src/features/chat/ChatDrawers.tsx) 与独立样式 [chat.css](web/src/features/chat/chat.css)，并清理 [styles.css](web/src/styles.css) 中已迁移的旧对话样式（1,643 行）。
+- **核心交互体验升级**：
+  - 消息流采用用户右对齐鼠尾草绿气泡（`.user-bubble`）、系统居中胶囊（`.system-pill`）与助手左对齐清晰排版，保留菜品卡片（`.meal-result`）结构与「整道菜 · 营养估算」口径标识。
+  - 待确认操作（饮食变更预览、餐食预览、画像变更与记忆动作）改为内联呈现在输入区上方（[InlineConfirmationCard.tsx](web/src/features/chat/InlineConfirmationCard.tsx)），取消自动弹出「执行过程」右侧抽屉。
+  - 底部输入栏支持多行自适应增高（`40px`–`140px`，占位符「今天想吃什么？」），新增懒加载快捷「记一餐」（`文字或照片记餐` 弹窗直达 `ParseIntake` / `IntakeEditor` / `FoodEditor` / `DietPreview`），并在欢迎卡片与后续建议芯片中支持点击直接发送（禁用态回退填框）。
+  - 流式执行进度卡片映射为人性化阶段标签，隐藏内部智能体标识；「查看执行记录」入口继续受 `developerMode` 开关门控。
+- **同步测试脚本**：调整 [verify_diet_chat_web.py](scripts/verify_diet_chat_web.py) 仅在「关闭执行过程」按钮可见时点击关闭，以适配内联确认卡片交互。
+- **实测验证结果（隔离 Docker 容器，`APP_ENV=demo` + `MODEL_PROVIDER=fake`，2026-12-16）**：
+  - `ruff check scripts/verify_diet_chat_web.py`：`All checks passed!`
+  - `npm run typecheck`（`tsc -b --pretty false`）与 `npm run build`（`tsc -b && vite build`，`1830 modules transformed`，`dist/assets/index-Krg3RXd5.css` `88.77 kB` / `dist/assets/index-Db-Kr0Xf.js` `522.94 kB`）：0 错误通过。
+  - `scripts/verify_web.py --navigation-only`（`1440×1000` 与 `390×844`）：**7 项通过**，`page_errors: []`。
+  - 完整 `scripts/verify_web.py`（`1440×1000`、`1024×768`、`768×1024`、`390×844`、`320×740`）：**17 项通过**，`page_errors: []`；结合 Phase 2 额外行内 Playwright 校验确认「记一餐」弹窗及欢迎卡片点击直发正常、`page_errors: 0`，并人工审阅 `plan-preview.png`、`plan-preview-390.png`、`mobile.png`、`recommendation.png` 确认视觉、内联确认卡与移动端单行输入占位符均无裁切或遮挡；临时验证容器、镜像及输出目录已全部清理，既有容器与数据库未受影响。
+- **边界与下一步**：[verify_diet_chat_web.py](scripts/verify_diet_chat_web.py) 已同步并通过 `ruff` 检查，但因独立 `MODEL_PROVIDER=fake` 演示模型不解析 `"帮我记：我今天午餐吃了苹果，重量不知道"` 原话且脚本未写入隔离 `userId`，尚未在真实模型或自定义解析夹具下单独跑通；下一步征求确认后推进 **Phase 3（今日饮食仪表盘与高频表单重构）**。
+
+## 前端全面重构 Phase 1 验收通过（2026-12-16）
+
+已完成前端重构 **Phase 1（温馨自然食谱风设计系统底座、顶部水平 Tab 导航壳层与开发者模式开关）** 实现与隔离容器端到端验收：
+- **温馨自然食谱风设计系统**：新增 [tokens.css](web/src/styles/tokens.css)、[base.css](web/src/styles/base.css)、[layout.css](web/src/styles/layout.css)、[components.css](web/src/styles/components.css)（暖米白画布 `#F8F6F1` + 鼠尾草深绿 `#1F6B4E` + 暖杏辅色 `#D97736`），在 [main.tsx](web/src/main.tsx) 统一加载并清理 [styles.css](web/src/styles.css)、[diet.css](web/src/features/diet/diet.css) 与 [index.html](web/index.html) 的旧壳层及硬编码冷色样式，修复 `.view-chat` 在弹性壳层中的定高问题。
+- **顶部水平 Tab 栏 + 移动固定底栏**：重构 [App.tsx](web/src/App.tsx)，桌面端采用顶部水平主导航（`对话`、`饮食记录`、`周餐单`、`私人食谱`、`饮食偏好`，将原归入开发工具的餐单移回主导航），移动端（`<=900px`）切换为固定底部 5-Tab 导航栏；右上角合并为连接状态胶囊与弹出卡（`#app-connection`），并监听 `hashchange` 同步页内锚点跳转。
+- **开发者模式开关**：新增 [preferences.ts](web/src/lib/preferences.ts) 与 [Switch.tsx](web/src/components/ui/Switch.tsx)，在 [ProfileView.tsx](web/src/features/profile/ProfileView.tsx) 增加「开发者模式」开关（默认关闭）；关闭时隐藏顶栏 `执行记录` / `质量评估` 入口及 [ChatView.tsx](web/src/features/chat/ChatView.tsx) 回复底部的「查看执行记录」按钮，直接访问开发者路由时顶部显示引导提示条。
+- **同步浏览器回归脚本**：已按新导航结构与开发者模式同步 [verify_web.py](scripts/verify_web.py)、[verify_durable_web.py](scripts/verify_durable_web.py)、[verify_conversation_trash.py](scripts/verify_conversation_trash.py)、[verify_extensions_web.py](scripts/verify_extensions_web.py)、[verify_personal_recipes_web.py](scripts/verify_personal_recipes_web.py) 与 [verify_profile_memory_web.py](scripts/verify_profile_memory_web.py)。
+- **实测验证结果（隔离 Docker 容器，`APP_ENV=demo` + `MODEL_PROVIDER=fake`，2026-12-16）**：
+  - `ruff check`（6 个同步脚本）：`All checks passed!`
+  - `npm run typecheck`（`tsc -b --pretty false`）与 `npm run build`（`tsc -b && vite build`，`1822 modules transformed`，`dist/assets/index-DAZLVY-4.css` `85.25 kB` / `dist/assets/index-CeKQUqF6.js` `517.46 kB`）：0 错误通过。
+  - `scripts/verify_web.py --navigation-only`（`1440×1000` 与 `390×844`）：**7 项通过**，`page_errors: []`（验证默认隐藏开发者入口、切页保留流式对话与草稿、取消生成）。
+  - 完整 `scripts/verify_web.py`（`1440×1000`、`1024×768`、`768×1024`、`390×844`、`320×740`）：**17 项通过**，`page_errors: []`，并人工审阅 `welcome-1440.png`、`recommendation.png`、`saved-plan-1440.png`、`welcome-390.png`、`mobile.png` 确认视觉与响应布局无溢出或遮挡；临时验证容器与镜像已全部清理，既有容器与数据库未受影响。
+- **边界与下一步**：其余 5 个同步的专项 Playwright 脚本（`verify_durable_web.py`、`verify_conversation_trash.py`、`verify_extensions_web.py`、`verify_personal_recipes_web.py`、`verify_profile_memory_web.py`）本轮仅通过 `ruff` 静态校验，尚未单独运行端到端；下一步推进 **Phase 2（对话工作台重构）**。
+
+## 联网研究、自定义只读 MCP 与专家子代理验收完成（E01–E05，2026-12-15）
+
+已完成[联网研究、自定义只读 MCP 与专家子代理设计基线](docs/web-research-mcp-subagents-design-2026-12-08.md)全部 **E01–E05** 工作包实现与验收（详见[验收报告](docs/web-research-mcp-subagents-acceptance-2026-12-15.md)）：
+- **后端与安全隔离**：AES-256-GCM 鉴权加密、SSRF 拦截、可插拔联网后端（`Tavily` + `Fake`）、自定义只读 Streamable HTTP MCP 发现/写工具拦截与 `ScopedToolResolver` 隔离、内置/自定义只读专家子代理与 `SubagentRunner`、`/api/v1/extensions/*`、`run_options` 透传、脱敏 ZIP 导出及 `DeletionJournal` / 墓碑防复活闭环。
+- **最新全量验证（最终后端代码定稿后）**：`ruff check .`、`MYPYPATH=src mypy --explicit-package-bases src/nutripilot apps`（155 文件无错）、`python docs/specs/check_diet_contract.py`（38 通过 / 23 拒绝 / 14 工具 / 17 动作）、以及隔离 PG（`nutripilot_test_0010`，Alembic `0010`）+ Redis + Qdrant 全量 `pytest` 共 **`1068 passed, 3 skipped, 0 failed`**。
+- **前端与受控真模型/实网联调**：`npm run typecheck` 与 `vite build`（1815 模块）通过；`verify_extensions_web.py` 与 `verify_profile_memory_web.py` 在 `1440x900` 与 `390x844` 双视口均通过且 0 `page_errors`；受控 `qwen-plus` + 本地 Streamable HTTP MCP 验证 `off` 默认关闭、委托 `subagent__diet_researcher` 及实时调用 `ext_mcp__seasonal__get_seasonal_produce`；补配 `.env` 密钥后完成实网 Tavily 直连（`search` 1.1s / 3 hits、`research` 2.7s / 3 hits）与 `qwen-plus` + `web_search` 端到端实测（`status=completed`，5 条 `web_unverified` 引用；`deep_research`+子代理成功触发工具后触发保守解释降级），`EXTENSIONS_SECRET_KEY` `v1:` 加解密闭环通过。
+- **边界与环境说明**：原始业务库 `nutripilot` 仍保持 `0007_diet_resource_purge` 且未受影响，现有 `8006`/`5178` 服务未做切换或重启。
+
 ## 长期画像与记忆管理第三站与整体验收完成（M01–M05，2026-12-07）
 
 - 按[长期画像与记忆管理设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M05 前端升级与整体验收**（至此 **M01–M05** 全部工作包交付完毕，L01–L12 验收通过；“独立过敏原资料与提醒”按约定继续后置，详见[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)）：
@@ -192,7 +317,7 @@
 | 本地验收完成（M01–M05，2026-12-07） | 长期画像与记忆管理 | 按[设计基线](docs/profile-memory-management-design-2026-12-07.md)完成 **M01–M05** 全部工作包：Alembic `0009`、画像双版本/逐字段溯源/增量更新与发布前安全复核、菜品反馈撤销、`user_memories` 方案 B（CRUD/边界拦截/导出清除重放）、`memory_epoch` 逻辑遗忘与物理擦除重建、PG + Qdrant `chat_memory_{provider}` 混合历史召回与降级、前端 `#profile`/`#chat`/`#diet` 升级；L01–L12 验收（全量+定向后端、Playwright 双视口及真实 `qwen-plus` + `BAAI/bge-m3` 六场景小样本）全部通过，独立过敏原资料与提醒继续后置。[整体验收报告](docs/profile-memory-management-acceptance-2026-12-07.md)。 |
 | 阶段验收通过（持续优化） | 回答质量 | 已完成 `recommendation-v61` 与确定性规则误伤修复、配方版本透传，真实 `qwen-plus` 12 轮矩阵 12/12 完成、18 轮自然对话 17/18 通过（1 项触发安全红线降级保留），2026-11-29 xerina 确认阶段验收通过；后续结合离线评测持续优化。[专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。 |
 | 已明确后置 | 独立过敏原资料与提醒 | 已有过敏原过滤及个人食物的过敏原事实；独立资料维护和新增提醒机制仍待做，不能重复算作现有过滤未实现。 |
-| 待明确场景 | 联网研究、自定义Agent/MCP | 已有开发侧MCP接入；面向用户的联网研究及自定义工具配置需另行设计。已有Trace和评测，统计监控按实际缺口补充。 |
+| 已实现并验收（E01–E05，2026-12-15，含实网 Tavily 验证） | 联网研究、自定义只读 MCP 与专家子代理 | 按[设计基线](docs/web-research-mcp-subagents-design-2026-12-08.md)完成 **E01–E05** 全量实现与验收（详见[验收报告](docs/web-research-mcp-subagents-acceptance-2026-12-15.md)）：`ruff` / `mypy` / 饮食契约校验通过，全量后端测试 `1068 passed, 3 skipped, 0 failed`（隔离库 `nutripilot_test_0010`），前端 `typecheck` / `vite build` 及 `verify_extensions_web.py`、`verify_profile_memory_web.py` 双视口（`1440x900`、`390x844`）通过；受控 `qwen-plus` + Streamable HTTP MCP 与实网 Tavily（直连 `search`/`research` 及端到端 `web_search` 5 条 `web_unverified` 引用通过，`deep_research`+子代理调用后触发保守降级）完成联调。 |
 | 上线前待完成，当前不部署 | 账户体系与正式部署 | 注册登录、账户恢复/注销、原业务数据迁移切换、部署加密/异机备份及30天实际销毁等另行交付；本地固定账号不替代公开账户体系。 |
 
 饮食管理既有完成范围及证据以下方验收记录为准。

@@ -53,9 +53,11 @@ from nutripilot.tools import ToolExecutor
 from nutripilot.tracing import TraceRecorder
 
 if TYPE_CHECKING:
+    from nutripilot.agent.subagents.runner import SubagentRunner
     from nutripilot.application.diet_management import DietManagement
     from nutripilot.memory.vector_index import ChatMemoryVectorIndex
     from nutripilot.retrieval.ports import Embedder
+    from nutripilot.tools.external_mcp.resolver import ScopedToolResolver
     from nutripilot.tools.local.ports import LocalDataStore
 
 
@@ -255,19 +257,33 @@ def create_agent_graph(
     data_store: LocalDataStore | None = None,
     vector_index: ChatMemoryVectorIndex | None = None,
     embedder: Embedder | None = None,
+    scoped_tool_resolver: ScopedToolResolver | None = None,
+    subagent_runner: SubagentRunner | None = None,
 ) -> AgentGraph:
     """Build the deterministic graph with three online LLM Worker Agents."""
 
     gateway = BudgetedModelGateway(gateway)
     intent = IntentAgent(gateway, recorder)
-    planner = PlannerAgent(gateway, recorder, tool_executor.registry)
+    planner = PlannerAgent(
+        gateway,
+        recorder,
+        tool_executor.registry,
+        scoped_resolver=scoped_tool_resolver,
+        subagent_runner=subagent_runner,
+    )
     personal = PersonalMealRecommendation(diet, tool_executor, gateway, recorder) if diet else None
     recommendation = RecommendationAgent(gateway, recorder, personal)
     risk = RiskNode(RiskGuard(), recorder)
     blocked = BlockedResponseNode(recorder)
     scope = ScopeResponseNode(recorder)
     clarify = ClarifyNode(recorder)
-    tool = ToolExecutionNode(tool_executor, recorder, diet)
+    tool = ToolExecutionNode(
+        tool_executor,
+        recorder,
+        diet,
+        scoped_resolver=scoped_tool_resolver,
+        subagent_runner=subagent_runner,
+    )
     confirmation = ConfirmationNode(recorder, diet)
     output = OutputGuardNode(OutputGuard(), recorder, data_store=data_store)
     budget = BudgetExceededNode(recorder)

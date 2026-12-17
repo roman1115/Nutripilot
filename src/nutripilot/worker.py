@@ -16,7 +16,12 @@ async def serve() -> None:
         raise RuntimeError("独立 Worker 需要 PostgreSQL 持久化模式。")
     await start_container(container)
     assert container.chat_runs is not None
-    worker = ChatWorker(container.chat_service, container.chat_runs.store, container.settings)
+    worker = ChatWorker(
+        container.chat_service,
+        container.chat_runs.store,
+        container.settings,
+        extensions_store=container.extensions_store,
+    )
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         try:

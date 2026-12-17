@@ -12,6 +12,7 @@ from apps.nutrition_mcp.service import NutritionMCPService
 from sqlalchemy import text
 
 from nutripilot.agent import create_agent_graph
+from nutripilot.agent.subagents import SubagentRunner
 from nutripilot.application.chat_runs import ChatRunService
 from nutripilot.application.chat_service import ChatService
 from nutripilot.application.diet_management import DietManagement
@@ -21,11 +22,15 @@ from nutripilot.infrastructure import PostgresDataStore, RedisTTLStore, StaticWe
 from nutripilot.infrastructure.chat_tasks import ChatTaskStore
 from nutripilot.infrastructure.diet_deletions import DeletionJournal
 from nutripilot.infrastructure.diet_store import PostgresDietStore
+from nutripilot.infrastructure.extensions_crypto import ExtensionsSecretBox
+from nutripilot.infrastructure.extensions_store import PostgresExtensionsStore
 from nutripilot.infrastructure.memory import load_seed_store
 from nutripilot.memory.vector_index import ChatMemoryIndexer, QdrantChatMemoryIndex
+from nutripilot.model_gateway.budget import BudgetedModelGateway
 from nutripilot.paths import project_root
 from nutripilot.retrieval import RetrievalService
 from nutripilot.tools import ToolExecutor, ToolRegistry
+from nutripilot.tools.external_mcp import ScopedToolResolver
 from nutripilot.tools.local import register_local_tools
 from nutripilot.tools.local.diet import register_diet_tools
 from nutripilot.tools.mcp import (
@@ -34,6 +39,7 @@ from nutripilot.tools.mcp import (
     StreamableHTTPMCPTransport,
 )
 from nutripilot.tools.mcp.transport import MCPTransport
+from nutripilot.tools.web_research import build_web_research_provider
 
 if TYPE_CHECKING:
     from nutripilot.application.container import ApplicationContainer
@@ -59,7 +65,12 @@ async def start_container(container: ApplicationContainer) -> None:
         )
         from nutripilot.application.chat_worker import ChatWorker
 
-        container.chat_worker = ChatWorker(container.chat_service, tasks, container.settings)
+        container.chat_worker = ChatWorker(
+            container.chat_service,
+            tasks,
+            container.settings,
+            extensions_store=container.extensions_store,
+        )
         container.chat_worker_task = asyncio.create_task(container.chat_worker.run())
         await container.chat_worker.ready.wait()
         return
@@ -161,6 +172,29 @@ async def start_container(container: ApplicationContainer) -> None:
             memory_vector_index, memory_embedder, recorder=container.recorder
         )
         stack.push_async_callback(memory_indexer.close)
+        extensions_store = PostgresExtensionsStore(store.engine)
+        await extensions_store.initialize()
+        secret_box = container.secret_box or ExtensionsSecretBox.from_settings(container.settings)
+        web_research_provider = (
+            container.web_research_provider
+            if container.web_research_provider is not None
+            else build_web_research_provider(container.settings)
+        )
+        scoped_tool_resolver = ScopedToolResolver(
+            settings=container.settings,
+            extensions_store=extensions_store,
+            secret_box=secret_box,
+            web_research_provider=web_research_provider,
+        )
+        subagent_runner = SubagentRunner(
+            gateway=BudgetedModelGateway(container.gateway),
+            tool_executor=executor,
+            scoped_resolver=scoped_tool_resolver,
+            recorder=container.recorder,
+            settings=container.settings,
+            extensions_store=extensions_store,
+            data_store=store,
+        )
         graph = create_agent_graph(
             gateway=container.gateway,
             tool_executor=executor,
@@ -174,6 +208,8 @@ async def start_container(container: ApplicationContainer) -> None:
             data_store=store,
             vector_index=memory_vector_index,
             embedder=memory_embedder,
+            scoped_tool_resolver=scoped_tool_resolver,
+            subagent_runner=subagent_runner,
         )
         tasks = ChatTaskStore.create(container.settings.database_url, container.settings.chat_queue)
         await asyncio.to_thread(tasks.initialize)
@@ -193,6 +229,11 @@ async def start_container(container: ApplicationContainer) -> None:
         container.graph = graph
         container.chat_service = chat_service
         container.chat_memory_indexer = memory_indexer
+        container.extensions_store = extensions_store
+        container.secret_box = secret_box
+        container.web_research_provider = web_research_provider
+        container.scoped_tool_resolver = scoped_tool_resolver
+        container.subagent_runner = subagent_runner
         container.chat_runs = ChatRunService(
             chat_service, tasks, container.settings.chat_max_queued
         )

@@ -80,6 +80,12 @@ _UNIT_ALIASES = {
 }
 
 
+def _is_extension_tool(name: str | None) -> bool:
+    if not isinstance(name, str):
+        return False
+    return name in {"web_search", "deep_research"} or name.startswith(("ext_mcp__", "subagent__"))
+
+
 def answer_evidence(
     results: list[dict[str, Any]], state: AgentState, *, historical: bool = False,
 ) -> list[dict[str, Any]]:
@@ -108,11 +114,15 @@ def answer_evidence(
             continue
         if state.get("intent") == Intent.RECIPE_QUERY.value and name not in {
             "get_recipe", "get_personal_recipe", "get_user_profile",
-        }:
+        } and not _is_extension_tool(name):
             continue
         if name == "search_meals" and state.get("intent") == Intent.RECIPE_QUERY.value:
             continue
-        if task.get("context") == "general" and name != "get_user_profile":
+        if (
+            task.get("context") == "general"
+            and name != "get_user_profile"
+            and not _is_extension_tool(name)
+        ):
             continue
         if name == "get_weather_context" and not needs_weather:
             continue
@@ -307,6 +317,41 @@ def answer_sources(state: AgentState) -> dict[str, Citation]:
         if not isinstance(data, dict):
             continue
         tool_name = result.get("tool_name")
+        if _is_extension_tool(tool_name):
+            for raw_cit in result.get("citations", []):
+                if not isinstance(raw_cit, dict) or not raw_cit.get("source_id"):
+                    continue
+                meta = raw_cit.get("metadata") or {}
+                trust = meta.get("trust_level")
+                if trust not in {
+                    "verified_catalog",
+                    "personal_record",
+                    "web_unverified",
+                    "external_mcp_unverified",
+                }:
+                    if tool_name in {"web_search", "deep_research"}:
+                        trust = "web_unverified"
+                    elif str(tool_name).startswith("ext_mcp__"):
+                        trust = "external_mcp_unverified"
+                    else:
+                        trust = "verified_catalog"
+                source_type = (
+                    "web"
+                    if trust == "web_unverified"
+                    else "external_mcp"
+                    if trust == "external_mcp_unverified"
+                    else "subagent"
+                )
+                sid = str(raw_cit["source_id"])
+                sources[sid] = Citation(
+                    source_id=sid,
+                    title=str(raw_cit.get("title") or sid),
+                    source_type=source_type,
+                    uri=raw_cit.get("uri"),
+                    excerpt=raw_cit.get("excerpt"),
+                    trust_level=trust,
+                )
+            continue
         if tool_name == "get_personal_recipe":
             raw = data.get("citation") or {}
             recipe = data.get("recipe") or {}
@@ -1071,7 +1116,7 @@ def prose_issues(
             f"DIETARY_PROSE_CONFLICT: 不要使用{'、'.join(conflicts)}；"
             "来源中的可选配料也不能覆盖用户禁忌，删除添加建议并明确省略。"
         )
-    if re.search(r"(?:不含|没有|无)(?:任何|常见|已知)?过敏原", text):
+    if re.search(r"(?:不含|没有|无)(?:任何|常见|已知){0,3}过敏原", text):
         issues.append("ALLERGEN_ABSENCE_NOT_VERIFIED: 未标注不等于不含过敏原，不能保证无风险。")
     if (
         state.get("intent") in _RECOMMENDATION_INTENTS

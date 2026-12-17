@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from apps.nutrition_mcp.service import NutritionMCPService
 
 from nutripilot.agent import AgentGraph, create_agent_graph
+from nutripilot.agent.subagents import SubagentRunner
 from nutripilot.application.chat_service import ChatService
 from nutripilot.application.diet_management import DietManagement
 from nutripilot.application.evaluation_service import EvaluationService
@@ -19,6 +20,8 @@ from nutripilot.evaluation import EvalRunner
 from nutripilot.infrastructure import InMemoryDataStore, StaticWeatherProvider, load_seed_store
 from nutripilot.infrastructure.diet_foods import CatalogDietFoodResolver
 from nutripilot.infrastructure.diet_store import MemoryDietStore
+from nutripilot.infrastructure.extensions_crypto import ExtensionsSecretBox
+from nutripilot.infrastructure.extensions_store import MemoryExtensionsStore
 from nutripilot.infrastructure.history import InMemoryConversationStore, SQLiteConversationStore
 from nutripilot.infrastructure.run_store import SQLiteRunStore
 from nutripilot.memory.vector_index import ChatMemoryIndexer, InMemoryChatMemoryIndex
@@ -27,6 +30,7 @@ from nutripilot.model_gateway import (
     ModelGateway,
     OpenAICompatibleModelGateway,
 )
+from nutripilot.model_gateway.budget import BudgetedModelGateway
 from nutripilot.paths import project_root
 from nutripilot.retrieval import (
     BGEEmbedder,
@@ -38,6 +42,7 @@ from nutripilot.retrieval import (
 from nutripilot.retrieval.catalog import FoodCatalog
 from nutripilot.retrieval.ports import Embedder, MealReranker
 from nutripilot.tools import ToolExecutor, ToolRegistry
+from nutripilot.tools.external_mcp import ScopedToolResolver
 from nutripilot.tools.local import register_local_tools
 from nutripilot.tools.local.diet import register_diet_tools
 from nutripilot.tools.mcp import (
@@ -46,6 +51,7 @@ from nutripilot.tools.mcp import (
     StreamableHTTPMCPTransport,
 )
 from nutripilot.tools.mcp.transport import MCPTransport
+from nutripilot.tools.web_research import WebResearchProvider, build_web_research_provider
 from nutripilot.tracing import InMemoryTraceRecorder, TraceRecorder
 from nutripilot.tracing.recorder import SQLiteTraceRecorder
 
@@ -74,6 +80,11 @@ class ApplicationContainer:
     chat_worker: Any | None = None
     diet_parsing: DietParsingService | None = None
     chat_memory_indexer: ChatMemoryIndexer | None = None
+    extensions_store: Any | None = None
+    secret_box: ExtensionsSecretBox | None = None
+    web_research_provider: WebResearchProvider | None = None
+    scoped_tool_resolver: ScopedToolResolver | None = None
+    subagent_runner: SubagentRunner | None = None
 
 
 def build_container(
@@ -117,6 +128,24 @@ def build_container(
     memory_indexer = ChatMemoryIndexer(
         memory_vector_index, memory_embedder, recorder=selected_recorder
     )
+    extensions_store = MemoryExtensionsStore()
+    secret_box = ExtensionsSecretBox.from_settings(selected_settings)
+    web_research_provider = build_web_research_provider(selected_settings)
+    scoped_tool_resolver = ScopedToolResolver(
+        settings=selected_settings,
+        extensions_store=extensions_store,
+        secret_box=secret_box,
+        web_research_provider=web_research_provider,
+    )
+    subagent_runner = SubagentRunner(
+        gateway=BudgetedModelGateway(selected_gateway),
+        tool_executor=selected_executor,
+        scoped_resolver=scoped_tool_resolver,
+        recorder=selected_recorder,
+        settings=selected_settings,
+        extensions_store=extensions_store,
+        data_store=selected_store,
+    )
     graph = create_agent_graph(
         gateway=selected_gateway,
         tool_executor=selected_executor,
@@ -129,6 +158,8 @@ def build_container(
         data_store=selected_store,
         vector_index=memory_vector_index,
         embedder=memory_embedder,
+        scoped_tool_resolver=scoped_tool_resolver,
+        subagent_runner=subagent_runner,
     )
     chat_service = ChatService(
         graph,
@@ -152,6 +183,11 @@ def build_container(
         runtime_mode=selected_settings.app_mode,
         run_store=run_store,
         chat_memory_indexer=memory_indexer,
+        extensions_store=extensions_store,
+        secret_box=secret_box,
+        web_research_provider=web_research_provider,
+        scoped_tool_resolver=scoped_tool_resolver,
+        subagent_runner=subagent_runner,
     )
 
 

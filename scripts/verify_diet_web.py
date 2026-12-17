@@ -124,6 +124,13 @@ def main() -> None:
                     ), "Horizontal overflow"
                     assert not errors, errors
                     page.screenshot(path=str(args.output_dir / f"{width}-week.png"), full_page=True)
+                    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+                    if top_nav.is_visible():
+                        top_nav.get_by_role("button", name="私人食谱", exact=True).click()
+                    else:
+                        page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
+                            "button", name="私人食谱", exact=True
+                        ).click()
                     page.get_by_role("button", name="个人食物", exact=True).click()
                     page.get_by_role("button", name="添加食物", exact=True).click()
                     food_editor = page.get_by_role("dialog", name="添加个人食物", exact=True)
@@ -169,6 +176,12 @@ def main() -> None:
                     page.screenshot(
                         path=str(args.output_dir / f"{width}-foods.png"), full_page=True
                     )
+                    if top_nav.is_visible():
+                        top_nav.get_by_role("button", name="饮食记录", exact=True).click()
+                    else:
+                        page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
+                            "button", name="饮食记录", exact=True
+                        ).click()
                     page.get_by_role("button", name="记录与分析", exact=True).click()
                     page.get_by_role("button", name="每日", exact=True).click()
                     page.get_by_role("button", name="记录已吃", exact=True).click()

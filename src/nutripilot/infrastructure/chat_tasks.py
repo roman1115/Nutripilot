@@ -35,6 +35,7 @@ from nutripilot.application.history import (
     score_structured_message,
 )
 from nutripilot.domain.execution import ExecutionOwnershipLost
+from nutripilot.infrastructure.extensions_schema import CHAT_RUNS_OPTIONS_PG_SCHEMA
 from nutripilot.infrastructure.memory_schema import CHAT_MEMORY_PG_SCHEMA
 
 ACTIVE = ("queued", "running", "cancelling")
@@ -135,6 +136,8 @@ class ChatTaskStore:
             if self.postgres:
                 for statement in CHAT_MEMORY_PG_SCHEMA:
                     connection.execute(text(statement))
+                for statement in CHAT_RUNS_OPTIONS_PG_SCHEMA:
+                    connection.execute(text(statement))
             else:
                 thread_cols = {
                     row[1]
@@ -166,6 +169,12 @@ class ChatTaskStore:
                     connection.execute(
                         text("ALTER TABLE chat_messages ADD COLUMN meal_names TEXT")
                     )
+                run_cols = {
+                    row[1]
+                    for row in connection.execute(text("PRAGMA table_info(chat_runs)")).all()
+                }
+                if "run_options" not in run_cols:
+                    connection.execute(text("ALTER TABLE chat_runs ADD COLUMN run_options TEXT"))
                 connection.execute(
                     text(
                         """CREATE TABLE IF NOT EXISTS chat_forgotten_messages (
@@ -655,6 +664,7 @@ class ChatTaskStore:
         kind: str,
         message: ConversationMessage,
         max_queued: int,
+        run_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         try:
@@ -722,9 +732,9 @@ class ChatTaskStore:
                     text(
                         "INSERT INTO chat_runs "
                         "(id,queue,thread_id,user_id,request_key,request_hash,kind,state,status,"
-                        "created_at,updated_at) "
+                        "created_at,updated_at,run_options) "
                         "VALUES (:id,:queue,:thread,:user,:key,:hash,:kind,:state,"
-                        "'queued',:now,:now)"
+                        "'queued',:now,:now,:run_options)"
                     ),
                     {
                         "id": state["run_id"],
@@ -736,6 +746,7 @@ class ChatTaskStore:
                         "kind": kind,
                         "state": _json(state),
                         "now": now,
+                        "run_options": _json(run_options) if run_options is not None else None,
                     },
                 )
                 self._event(
@@ -971,6 +982,8 @@ class ChatTaskStore:
                 | {"now": now},
             )
             row["state"] = json.loads(row["state"])
+            if row.get("run_options"):
+                row["state"].setdefault("run_options", json.loads(row["run_options"]))
             return row
 
     def _check(

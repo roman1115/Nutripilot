@@ -145,6 +145,7 @@ class RemoteToolSpec(BaseModel):
     name: str
     description: str
     input_schema: dict[str, Any] = Field(alias="inputSchema")
+    annotations: dict[str, Any] = Field(default_factory=dict)
     version: str = "1.0.0"
 
 

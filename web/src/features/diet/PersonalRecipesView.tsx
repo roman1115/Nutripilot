@@ -4,10 +4,14 @@ import {
   BookCopy,
   BookOpen,
   CalendarPlus,
+  ChefHat,
+  Clock,
   Edit3,
+  Layers,
   Plus,
   RefreshCw,
   Search,
+  Soup,
   Trash2,
   Utensils,
 } from "lucide-react";
@@ -16,6 +20,7 @@ import type { ConnectionState } from "../../types";
 import { CatalogAdaptDialog } from "./CatalogAdaptDialog";
 import { DietPreview } from "./DietPreview";
 import { IntakeEditor } from "./IntakeEditor";
+import { PersonalFoodsView } from "./PersonalFoodsView";
 import { PersonalRecipeDetail } from "./PersonalRecipeDetail";
 import { PersonalRecipeEditor } from "./PersonalRecipeEditor";
 import { PrivateImages } from "./PrivateImages";
@@ -53,7 +58,18 @@ function mondayOf(date: string) {
   return dateShift(date, -((weekday + 6) % 7));
 }
 
+const roleIcons: Record<MealRole, typeof Utensils> = {
+  complete_meal: Utensils,
+  dish: ChefHat,
+  staple: Layers,
+  soup: Soup,
+  snack: BookOpen,
+};
+
 export function PersonalRecipesView({ connection }: { connection: ConnectionState }) {
+  const [libraryTab, setLibraryTab] = useState<"recipes" | "foods">(() =>
+    new URLSearchParams(location.search).get("recipes_tab") === "foods" ? "foods" : "recipes",
+  );
   const [recipes, setRecipes] = useState<PersonalRecipeSummary[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [queryInput, setQueryInput] = useState("");
@@ -111,8 +127,14 @@ export function PersonalRecipesView({ connection }: { connection: ConnectionStat
   }, [buildListPath]);
 
   useEffect(() => {
-    if (connection !== "checking") void refresh();
-  }, [connection, refresh, revision]);
+    const url = new URL(location.href);
+    url.searchParams.set("recipes_tab", libraryTab);
+    history.replaceState({}, "", url);
+  }, [libraryTab]);
+
+  useEffect(() => {
+    if (connection !== "checking" && libraryTab === "recipes") void refresh();
+  }, [connection, libraryTab, refresh, revision]);
 
   useEffect(() => {
     const previewId = new URLSearchParams(location.search).get("recipe_preview");
@@ -237,41 +259,70 @@ export function PersonalRecipesView({ connection }: { connection: ConnectionStat
     <div className="page-container diet-view">
       <PageHeader
         title="私人食谱"
-        description="仅归属于当前用户的个人配方与步骤库，可安全参与饮食记录、周餐单与日常推荐。"
+        description="统一管理个人专属食谱做法与个人食材库，可安全参与饮食记录、周餐单与日常推荐。"
         eyebrow=""
         action={
           <div className="page-action-group">
             <button
               type="button"
               className="icon-button diet-refresh"
-              title="刷新私人食谱"
-              aria-label="刷新私人食谱"
+              title="刷新"
+              aria-label="刷新"
               disabled={loading}
-              onClick={() => void refresh()}
+              onClick={() => {
+                if (libraryTab === "foods") setRevision((value) => value + 1);
+                else void refresh();
+              }}
             >
               <RefreshCw size={17} />
             </button>
-            <button
-              type="button"
-              className="button button-secondary"
-              disabled={!online || busy}
-              onClick={() => setAdaptOpen(true)}
-            >
-              <BookCopy size={16} />
-              从公共菜谱改编
-            </button>
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={!online || busy}
-              onClick={() => setEditorState({})}
-            >
-              <Plus size={16} />
-              新建食谱
-            </button>
+            {libraryTab === "recipes" ? (
+              <>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  disabled={!online || busy}
+                  onClick={() => setAdaptOpen(true)}
+                >
+                  <BookCopy size={16} />
+                  从公共菜谱改编
+                </button>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={!online || busy}
+                  onClick={() => setEditorState({})}
+                >
+                  <Plus size={16} />
+                  新建食谱
+                </button>
+              </>
+            ) : null}
           </div>
         }
       />
+
+      <nav className="diet-section-tabs" aria-label="食谱与食材分区">
+        <button
+          type="button"
+          aria-pressed={libraryTab === "recipes"}
+          onClick={() => setLibraryTab("recipes")}
+        >
+          <BookOpen size={17} aria-hidden="true" />
+          全部食谱
+        </button>
+        <button
+          type="button"
+          aria-pressed={libraryTab === "foods"}
+          onClick={() => {
+            setSelectedId(null);
+            setLibraryTab("foods");
+          }}
+        >
+          <Utensils size={17} aria-hidden="true" />
+          个人食物
+        </button>
+      </nav>
 
       {error && <ErrorNotice message={error} />}
       {success && (
@@ -280,7 +331,9 @@ export function PersonalRecipesView({ connection }: { connection: ConnectionStat
         </p>
       )}
 
-      {selectedId ? (
+      {libraryTab === "foods" ? (
+        <PersonalFoodsView revision={revision} online={online} onPreview={showPreview} />
+      ) : selectedId ? (
         <PersonalRecipeDetail
           recipeId={selectedId}
           online={online}
@@ -384,148 +437,178 @@ export function PersonalRecipesView({ connection }: { connection: ConnectionStat
               </div>
             </div>
           ) : (
-            <div className="diet-recipe-grid">
-              {recipes.map((recipe) => {
-                const servingsNum =
-                  recipe.yield_servings && Number(recipe.yield_servings) > 0
-                    ? Number(recipe.yield_servings)
-                    : null;
-                const presentAllergens = recipe.allergens
-                  .filter((fact) => fact.state === "known_present")
-                  .map((fact) => fact.name);
-                return (
-                  <article
-                    className={`diet-recipe-card${recipe.deleted_at ? " is-deleted" : ""}`}
-                    key={recipe.id}
-                  >
-                    {recipe.media_ids.length > 0 && <PrivateImages ids={[recipe.media_ids[0]]} />}
-                    <div className="diet-recipe-card-body">
-                      <div className="diet-recipe-card-head">
-                        <h3>
+            <>
+              <div className="diet-recipe-count-bar">
+                <small className="muted">
+                  已加载 {recipes.length} 道私人食谱{cursor ? "，可继续加载" : ""}
+                </small>
+              </div>
+              <div className="diet-recipe-grid">
+                {recipes.map((recipe) => {
+                  const servingsNum =
+                    recipe.yield_servings && Number(recipe.yield_servings) > 0
+                      ? Number(recipe.yield_servings)
+                      : null;
+                  const presentAllergens = recipe.allergens
+                    .filter((fact) => fact.state === "known_present")
+                    .map((fact) => fact.name);
+                  const RoleIcon = roleIcons[recipe.meal_role];
+                  return (
+                    <article
+                      className={`diet-recipe-card${recipe.deleted_at ? " is-deleted" : ""}`}
+                      key={recipe.id}
+                    >
+                      {recipe.media_ids.length > 0 ? (
+                        <div className="diet-recipe-card-media">
+                          <PrivateImages ids={[recipe.media_ids[0]]} />
+                        </div>
+                      ) : (
+                        <div className={`diet-recipe-card-banner role-${recipe.meal_role}`}>
+                          <span className="diet-recipe-banner-role">
+                            <RoleIcon size={16} aria-hidden="true" />
+                            {mealRoles[recipe.meal_role]}
+                          </span>
+                          <div className="diet-recipe-banner-meta">
+                            {recipe.prep_minutes !== null && (
+                              <span>
+                                <Clock size={12} aria-hidden="true" />
+                                {recipe.prep_minutes} 分钟
+                              </span>
+                            )}
+                            {recipe.yield_servings && <span>{recipe.yield_servings} 份</span>}
+                          </div>
+                        </div>
+                      )}
+                      <div className="diet-recipe-card-body">
+                        <div className="diet-recipe-card-head">
+                          <h3>
+                            <button
+                              type="button"
+                              className="diet-recipe-title-link"
+                              onClick={() => setSelectedId(recipe.id)}
+                            >
+                              {recipe.name}
+                            </button>
+                          </h3>
+                          <span className="diet-recipe-version">v{recipe.version}</span>
+                        </div>
+                        <p className="diet-recipe-subtitle muted">
+                          {mealRoles[recipe.meal_role]} ·{" "}
+                          {recipe.meal_types.map((m) => meals[m]).join(" / ")}
+                          {recipe.yield_servings ? ` · ${recipe.yield_servings} 份` : ""}
+                          {recipe.prep_minutes !== null ? ` · ${recipe.prep_minutes} 分钟` : ""}
+                        </p>
+                        <div className="diet-recipe-nutrients">
+                          <span className="diet-recipe-nutrient-chip">
+                            整批热量：{rangeText(recipe.evidence.nutrients.calories_kcal.value, "calories_kcal")}
+                          </span>
+                          <span className="diet-recipe-nutrient-chip">
+                            蛋白：{rangeText(recipe.evidence.nutrients.protein_g.value, "protein_g")}
+                          </span>
+                          {servingsNum !== null && (
+                            <small className="diet-recipe-nutrient-chip is-muted">
+                              单份参考：
+                              {rangeText(
+                                scaledRange(recipe.evidence.nutrients.calories_kcal.value, 1 / servingsNum),
+                                "calories_kcal",
+                              )}
+                            </small>
+                          )}
+                        </div>
+                        <div className="diet-recipe-badges">
+                          <span className="diet-recipe-badge">
+                            {recipe.nutrition_mode === "ingredient_calculated"
+                              ? "原料汇总估算"
+                              : "本人手填"}
+                          </span>
+                          {recipe.compliance.has_unverified_allergens ? (
+                            <span className="diet-recipe-badge is-warning">过敏原未核验</span>
+                          ) : presentAllergens.length ? (
+                            <span className="diet-recipe-badge">
+                              含 {presentAllergens.join("、")}
+                            </span>
+                          ) : (
+                            <span className="diet-recipe-badge">过敏原已标注</span>
+                          )}
+                          {recipe.compliance.stale_ingredients.length > 0 && (
+                            <span className="diet-recipe-badge is-warning">原料已变更</span>
+                          )}
+                          {!recipe.compliance.eligible_for_auto_recommendation && (
+                            <span className="diet-recipe-badge is-warning">仅自用/需复核</span>
+                          )}
+                          {recipe.deleted_at && (
+                            <span className="diet-recipe-badge is-danger">已删除</span>
+                          )}
+                        </div>
+                        <div className="diet-recipe-card-actions">
                           <button
                             type="button"
-                            className="diet-recipe-title-link"
+                            className="button button-soft"
                             onClick={() => setSelectedId(recipe.id)}
                           >
-                            {recipe.name}
+                            查看做法
                           </button>
-                        </h3>
-                        <small className="muted">v{recipe.version}</small>
-                      </div>
-                      <p className="muted">
-                        {mealRoles[recipe.meal_role]} ·{" "}
-                        {recipe.meal_types.map((m) => meals[m]).join(" / ")}
-                        {recipe.yield_servings ? ` · ${recipe.yield_servings} 份` : ""}
-                        {recipe.prep_minutes !== null ? ` · ${recipe.prep_minutes} 分钟` : ""}
-                      </p>
-                      <div className="diet-recipe-nutrients">
-                        <span>
-                          整批热量：{rangeText(recipe.evidence.nutrients.calories_kcal.value, "calories_kcal")}
-                        </span>
-                        <span>
-                          蛋白：{rangeText(recipe.evidence.nutrients.protein_g.value, "protein_g")}
-                        </span>
-                        {servingsNum !== null && (
-                          <small className="muted">
-                            单份参考：
-                            {rangeText(
-                              scaledRange(recipe.evidence.nutrients.calories_kcal.value, 1 / servingsNum),
-                              "calories_kcal",
-                            )}
-                          </small>
-                        )}
-                      </div>
-                      <div className="diet-recipe-badges">
-                        <span className="diet-recipe-badge">
-                          {recipe.nutrition_mode === "ingredient_calculated"
-                            ? "原料汇总估算"
-                            : "本人手填"}
-                        </span>
-                        {recipe.compliance.has_unverified_allergens ? (
-                          <span className="diet-recipe-badge is-warning">过敏原未核验</span>
-                        ) : presentAllergens.length ? (
-                          <span className="diet-recipe-badge">
-                            含 {presentAllergens.join("、")}
-                          </span>
-                        ) : (
-                          <span className="diet-recipe-badge">过敏原已标注</span>
-                        )}
-                        {recipe.compliance.stale_ingredients.length > 0 && (
-                          <span className="diet-recipe-badge is-warning">原料已变更</span>
-                        )}
-                        {!recipe.compliance.eligible_for_auto_recommendation && (
-                          <span className="diet-recipe-badge is-warning">仅自用/需复核</span>
-                        )}
-                        {recipe.deleted_at && (
-                          <span className="diet-recipe-badge is-danger">已删除</span>
-                        )}
-                      </div>
-                      <div className="diet-recipe-card-actions">
-                        <button
-                          type="button"
-                          className="button button-secondary"
-                          onClick={() => setSelectedId(recipe.id)}
-                        >
-                          查看做法
-                        </button>
-                        {!recipe.deleted_at ? (
-                          <>
+                          {!recipe.deleted_at ? (
+                            <>
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                disabled={!online || busy}
+                                onClick={() => void openQuickAction(toPreset(recipe), false)}
+                              >
+                                <Utensils size={14} />
+                                记入饮食
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-secondary"
+                                disabled={!online || busy}
+                                onClick={() => void openQuickAction(toPreset(recipe), true)}
+                              >
+                                <CalendarPlus size={14} />
+                                加入餐单
+                              </button>
+                              <div className="diet-recipe-card-icons">
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="编辑食谱"
+                                  aria-label={`编辑 ${recipe.name}`}
+                                  disabled={!online || busy}
+                                  onClick={() => void openEditById(recipe.id)}
+                                >
+                                  <Edit3 size={16} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="删除食谱"
+                                  aria-label={`删除 ${recipe.name}`}
+                                  disabled={!online || busy}
+                                  onClick={() => void lifecycleChange(recipe, "delete")}
+                                >
+                                  <Trash2 size={16} />
+                                </button>
+                              </div>
+                            </>
+                          ) : (
                             <button
                               type="button"
                               className="button button-secondary"
                               disabled={!online || busy}
-                              onClick={() => void openQuickAction(toPreset(recipe), false)}
+                              onClick={() => void lifecycleChange(recipe, "restore")}
                             >
-                              <Utensils size={14} />
-                              记入饮食
+                              <ArchiveRestore size={15} />
+                              恢复
                             </button>
-                            <button
-                              type="button"
-                              className="button button-secondary"
-                              disabled={!online || busy}
-                              onClick={() => void openQuickAction(toPreset(recipe), true)}
-                            >
-                              <CalendarPlus size={14} />
-                              加入餐单
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-button"
-                              title="编辑食谱"
-                              aria-label={`编辑 ${recipe.name}`}
-                              disabled={!online || busy}
-                              onClick={() => void openEditById(recipe.id)}
-                            >
-                              <Edit3 size={16} />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-button"
-                              title="删除食谱"
-                              aria-label={`删除 ${recipe.name}`}
-                              disabled={!online || busy}
-                              onClick={() => void lifecycleChange(recipe, "delete")}
-                            >
-                              <Trash2 size={16} />
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="button button-secondary"
-                            disabled={!online || busy}
-                            onClick={() => void lifecycleChange(recipe, "restore")}
-                          >
-                            <ArchiveRestore size={15} />
-                            恢复
-                          </button>
-                        )}
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
           )}
           {cursor && (
             <button

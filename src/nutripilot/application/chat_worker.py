@@ -38,14 +38,25 @@ logger = logging.getLogger(__name__)
 
 
 class ChatWorker:
-    def __init__(self, chat: ChatService, store: ChatTaskStore, settings: Settings) -> None:
+    def __init__(
+        self,
+        chat: ChatService,
+        store: ChatTaskStore,
+        settings: Settings,
+        *,
+        extensions_store: Any | None = None,
+    ) -> None:
         self.chat, self.store, self.settings = chat, store, settings
         self.active: dict[str, tuple[asyncio.Task[None], RunExecution, int]] = {}
         self.stopping = asyncio.Event()
         self.ready = asyncio.Event()
         self.parsing = chat.diet_parsing
         self.privacy = (
-            DietPrivacyService(self.parsing, data_store=self.parsing.data_store)
+            DietPrivacyService(
+                self.parsing,
+                data_store=self.parsing.data_store,
+                extensions_store=extensions_store,
+            )
             if self.parsing
             else None
         )
@@ -266,6 +277,7 @@ class ChatWorker:
                         message=state["user_message"],
                         turn_id=state["turn_id"],
                         trace_id=state["trace_id"],
+                        run_options=state.get("run_options") or row.get("run_options"),
                         persist=False,
                     )
                     prepared["run_id"] = row["id"]

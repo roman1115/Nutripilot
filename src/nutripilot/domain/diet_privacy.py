@@ -40,6 +40,8 @@ class PurgeTombstone(DietModel):
         "personal_food",
         "personal_recipe",
         "user_memory",
+        "custom_mcp_server",
+        "custom_subagent",
         "target",
     ]
     entity_id: str

@@ -1,6 +1,8 @@
 import type { PersonalMealOption } from "./features/diet/types";
 
-export type ViewKey = "chat" | "diet" | "recipes" | "profile" | "plans" | "traces" | "evaluations";
+export type ViewKey = "chat" | "diet" | "recipes" | "profile" | "plans" | "settings" | "traces" | "evaluations";
+
+export type SettingsTab = "general" | "extensions" | "data" | "developer";
 
 export type ConnectionState = "checking" | "online" | "offline";
 export type ActivityStatus = "waiting" | "running" | "success" | "error";
@@ -17,15 +19,124 @@ export interface RuntimeStatus {
   storage: string;
   mcpTransport: string;
   authRequired: boolean;
+  webResearchEnabled?: boolean;
+  webResearchProvider?: string;
 }
+
+export type CitationTrustLevel =
+  | "authoritative"
+  | "user_unverified"
+  | "web_unverified"
+  | "external_mcp_unverified";
 
 export interface Citation {
   id?: string | number;
   title: string;
   source?: string;
+  sourceType?: string;
+  trustLevel?: CitationTrustLevel;
   excerpt?: string;
   score?: number;
   url?: string;
+}
+
+export type WebResearchMode = "off" | "search" | "deep_research";
+
+export interface RunOptions {
+  webResearchMode: WebResearchMode;
+  enabledMcpTools: string[];
+  enabledSubagents: string[];
+}
+
+export interface ExtensionsCapabilities {
+  webResearchEnabled: boolean;
+  webResearchProvider: string;
+  maxMcpServers: number;
+  maxCustomSubagents: number;
+  mcpServerCount: number;
+  customSubagentCount: number;
+}
+
+export interface DiscoveredMCPTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown>;
+  readOnlyAllowed: boolean;
+  blockedReason?: string;
+}
+
+export interface CustomMCPServer {
+  id: string;
+  userId: number;
+  name: string;
+  displayName: string;
+  endpoint: string;
+  authHeaderName?: string;
+  hasAuthSecret: boolean;
+  authTokenMasked?: string;
+  accessMode: "read_only";
+  timeoutSeconds: number;
+  enabled: boolean;
+  discoveredTools: DiscoveredMCPTool[];
+  enabledToolNames: string[];
+  lastTestedAt?: string;
+  lastTestStatus?: string;
+  lastTestError?: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string;
+}
+
+export interface MCPConnectionTestResult {
+  status: string;
+  message: string;
+  discoveredTools: DiscoveredMCPTool[];
+  allowedCount: number;
+  blockedCount: number;
+  testedAt: string;
+}
+
+export interface EffectiveSubagent {
+  id?: string;
+  name: string;
+  displayName: string;
+  description: string;
+  systemPrompt: string;
+  allowedTools: string[];
+  staleTools: string[];
+  maxSteps: number;
+  enabled: boolean;
+  builtin: boolean;
+  version: number;
+  deletedAt?: string;
+}
+
+export interface GroupedExtensionTools {
+  webResearch: {
+    enabled: boolean;
+    provider: string;
+    modes: WebResearchMode[];
+    tools: Array<{ name: string; label: string; description: string }>;
+  };
+  externalMcp: Array<{
+    serverId: string;
+    name: string;
+    displayName: string;
+    tools: Array<{ fullName: string; name: string; description: string }>;
+  }>;
+  subagents: EffectiveSubagent[];
+  selectableSubagentTools: {
+    builtin: Array<{ name: string; label: string; group: string }>;
+    externalMcp: Array<{
+      fullName: string;
+      serverName: string;
+      serverDisplayName: string;
+      name: string;
+      description: string;
+    }>;
+  };
 }
 
 export interface MealRecommendation {

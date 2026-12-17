@@ -95,6 +95,7 @@ async def execute_tool_with_events(
     execution_state: Any,
     *,
     state: Mapping[str, Any],
+    scoped_tools: Mapping[str, Any] | None = None,
 ) -> Any:
     """Execute a tool while emitting sanitized start/end stream events."""
     emit_tool_event(
@@ -106,7 +107,12 @@ async def execute_tool_with_events(
     )
     started = time.monotonic()
     try:
-        result = await executor.execute(call, context, execution_state)
+        if scoped_tools is not None:
+            result = await executor.execute(
+                call, context, execution_state, scoped_tools=scoped_tools
+            )
+        else:
+            result = await executor.execute(call, context, execution_state)
     except Exception:
         emit_tool_event(
             "tool_end",

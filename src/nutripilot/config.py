@@ -67,6 +67,15 @@ class Settings(BaseSettings):
     mcp_server_url: str = "http://localhost:8010/mcp"
     mcp_internal_token: str | None = None
     mcp_timeout_seconds: float = Field(default=8, gt=0, le=300)
+    web_research_provider: Literal["off", "fake", "tavily"] = "off"
+    tavily_api_key: str | None = None
+    web_research_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    web_research_max_results: int = Field(default=5, ge=1, le=10)
+    web_research_max_snippet_chars: int = Field(default=800, ge=100, le=4000)
+    extensions_secret_key: str | None = None
+    external_mcp_allowlist_hosts: str = ""
+    external_mcp_max_response_bytes: int = Field(default=65_536, ge=4_096, le=262_144)
+    subagent_max_steps: int = Field(default=4, ge=1, le=6)
     web_origin: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     @model_validator(mode="after")
@@ -95,6 +104,10 @@ class Settings(BaseSettings):
             raise ValueError("API_ACCESS_TOKENS is required in production")
         if self.resolved_qdrant_memory_collection == self.qdrant_collection:
             raise ValueError("QDRANT_MEMORY_COLLECTION must be isolated from QDRANT_COLLECTION")
+        if self.web_research_provider == "tavily" and not (
+            self.tavily_api_key and self.tavily_api_key.strip()
+        ):
+            raise ValueError("TAVILY_API_KEY is required when WEB_RESEARCH_PROVIDER=tavily")
         return self
 
     @property
@@ -116,6 +129,16 @@ class Settings(BaseSettings):
     @property
     def web_origins(self) -> list[str]:
         return [origin.strip() for origin in self.web_origin.split(",") if origin.strip()]
+
+    @property
+    def external_mcp_allowlist(self) -> tuple[str, ...]:
+        if self.app_mode == "production":
+            return ()
+        return tuple(
+            host.strip().lower()
+            for host in self.external_mcp_allowlist_hosts.split(",")
+            if host.strip()
+        )
 
 
 @lru_cache(maxsize=1)

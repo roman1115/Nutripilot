@@ -47,7 +47,7 @@ from nutripilot.tracing import TraceRecorder
 
 class RecommendationAgent:
     name = "RecommendationAgent"
-    prompt_version = "recommendation-v62"
+    prompt_version = "recommendation-v63"
     system_prompt = (
         "你是NutriPilot，回答日常饮食与做菜问题。先回应本轮问题，结合answer_task理解"
         "指代，自然表达，不套固定格式；补救先说现在怎么办，不重复长篇原因。\n"
@@ -65,6 +65,8 @@ class RecommendationAgent:
         "若资料来自私人食谱，必须自然标明“来自你的私人食谱 vN”"
         "与营养来源口径（原料汇总估算/本人手填），"
         "若有复核警告（review_warnings/warnings）必须明示用户核对，且不声称不含过敏原。"
+        "若资料包含网络检索或外部扩展工具结果（web_unverified/external_mcp_unverified），"
+        "必须明确标注“来自外部/网络参考（未核验）”，不可将其当作已验证营养依据或无过敏原保证。"
         "通用原理、补救可用可靠常识，明确适用前提；不能编造定量营养与安全阈值。\n"
         "营养按来源整份配方估算，不等于个人一餐。推荐角色为单道菜（而非完整一餐）的菜品时，"
         "称“午餐/晚餐的一道菜”，可简短提示搭配主食或蔬菜，不称单道菜为完整一餐。"
@@ -254,6 +256,7 @@ class RecommendationAgent:
             payload["discussed_meals"] = []
             payload["food_safety_reference"] = CHICKEN_SAFETY_REFERENCE
             payload["available_sources"] = {
+                **payload["available_sources"],
                 CHICKEN_SAFETY_REFERENCE["source_id"]: CHICKEN_SAFETY_REFERENCE["title"],
             }
         if state.get("intent") == Intent.CONVERSATION.value:

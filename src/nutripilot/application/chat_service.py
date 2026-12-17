@@ -33,6 +33,7 @@ from nutripilot.domain.chat_history import (
     ThreadNotFoundError as ThreadNotFoundError,
 )
 from nutripilot.domain.enums import Intent, Phase
+from nutripilot.domain.extensions import RunOptions
 
 if TYPE_CHECKING:
     from nutripilot.application.diet_parsing import DietParsingService
@@ -88,13 +89,21 @@ class ChatService:
     def _config(thread_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": thread_id}}
 
-    async def chat(self, *, user_id: int, message: str, thread_id: str | None = None) -> AgentState:
+    async def chat(
+        self,
+        *,
+        user_id: int,
+        message: str,
+        thread_id: str | None = None,
+        run_options: RunOptions | dict[str, Any] | None = None,
+    ) -> AgentState:
         thread_id = thread_id or str(uuid4())
         with self._claim(user_id, thread_id):
             state, config = await self._prepare_turn(
                 user_id=user_id,
                 message=message,
                 thread_id=thread_id,
+                run_options=run_options,
             )
             try:
                 result = await self.graph.ainvoke(state, config)
@@ -111,6 +120,7 @@ class ChatService:
         user_id: int,
         message: str,
         thread_id: str | None = None,
+        run_options: RunOptions | dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         thread_id = thread_id or str(uuid4())
         with self._claim(user_id, thread_id):
@@ -119,6 +129,7 @@ class ChatService:
                     user_id=user_id,
                     message=message,
                     thread_id=thread_id,
+                    run_options=run_options,
                 ):
                     yield event
             except asyncio.CancelledError:
@@ -127,12 +138,18 @@ class ChatService:
                 raise
 
     async def _stream_turn(
-        self, *, user_id: int, message: str, thread_id: str
+        self,
+        *,
+        user_id: int,
+        message: str,
+        thread_id: str,
+        run_options: RunOptions | dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         state, config = await self._prepare_turn(
             user_id=user_id,
             message=message,
             thread_id=thread_id,
+            run_options=run_options,
         )
         yield (
             "started",
@@ -160,6 +177,7 @@ class ChatService:
         turn_id: str | None = None,
         trace_id: str | None = None,
         persist: bool = True,
+        run_options: RunOptions | dict[str, Any] | None = None,
     ) -> tuple[AgentState, dict[str, Any]]:
         thread_id = thread_id or str(uuid4())
         config = self._config(thread_id)
@@ -235,6 +253,12 @@ class ChatService:
             trace_id=trace_id,
             current_date=today_in_timezone(self.timezone_name),
         )
+        normalized_options = (
+            run_options
+            if isinstance(run_options, RunOptions)
+            else RunOptions.model_validate(run_options or {})
+        )
+        state["run_options"] = normalized_options.model_dump(mode="json")
         from nutripilot.domain.diet import SubmissionAnchor
 
         zone = self.timezone_name

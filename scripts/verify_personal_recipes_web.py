@@ -16,8 +16,11 @@ def record_error(errors: list[str], error: Error) -> None:
 
 
 def navigate_view(page: Page, label: str) -> None:
-    page.get_by_role("button", name="功能导航", exact=True).click()
-    page.get_by_role("navigation", name="主导航", exact=True).get_by_role(
+    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+    if top_nav.is_visible():
+        top_nav.get_by_role("button", name=label, exact=True).click()
+        return
+    page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
         "button", name=label, exact=True
     ).click()
 
@@ -209,7 +212,7 @@ def main() -> None:
                     # Verify #diet search shows personal_recipe badge and #plans shows planned meal
                     navigate_view(page, "饮食记录")
                     expect(page.locator(".diet-event").filter(has_text=recipe_name)).to_have_count(1)
-                    navigate_view(page, "饮食计划")
+                    navigate_view(page, "周餐单")
                     expect(
                         page.locator(".diet-plan-slot li").filter(has_text=recipe_name)
                     ).to_have_count(1)
@@ -239,8 +242,8 @@ def main() -> None:
                     del_preview2.get_by_role("button", name="确认删除", exact=True).click()
                     expect(del_preview2).not_to_be_visible(timeout=10000)
 
-                    navigate_view(page, "饮食记录")
-                    page.get_by_role("button", name="数据管理", exact=True).click()
+                    page.get_by_role("button", name="设置", exact=True).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     management = page.get_by_role("region", name="数据管理", exact=True)
                     expect(management).to_have_attribute("aria-busy", "false", timeout=10000)
                     trash_row = management.locator(".diet-trash-row").filter(has_text=recipe_name)

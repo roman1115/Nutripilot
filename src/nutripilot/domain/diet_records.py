@@ -65,6 +65,8 @@ class ResourceRef(DietModel):
         "personal_food",
         "personal_recipe",
         "user_memory",
+        "custom_mcp_server",
+        "custom_subagent",
         "draft",
         "preview",
         "day_status",

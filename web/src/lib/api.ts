@@ -1,21 +1,29 @@
 import type {
   ChatStreamEvent,
   ConversationSummary,
+  CustomMCPServer,
+  DiscoveredMCPTool,
+  EffectiveSubagent,
   EvaluationRun,
+  ExtensionsCapabilities,
   FeedbackType,
   FieldProvenance,
+  GroupedExtensionTools,
+  MCPConnectionTestResult,
   MealFeedback,
   MealPlan,
   MealPlanItem,
   MemoryCategory,
   MemoryStatus,
   ProfileSourceKind,
+  RunOptions,
   RuntimeStatus,
   ThreadMemoryState,
   TraceEvent,
   TraceRun,
   UserMemory,
   UserProfile,
+  WebResearchMode,
 } from "../types";
 import { asArray, asRecord, firstNumber, firstString, normalizeNutrientRanges } from "./format";
 
@@ -142,6 +150,8 @@ export async function checkHealth(signal?: AbortSignal): Promise<RuntimeStatus |
       storage: firstString(source.storage) || "unknown",
       mcpTransport: firstString(source.mcp_transport) || "unknown",
       authRequired: source.auth_required === true,
+      webResearchEnabled: source.web_research_enabled === true,
+      webResearchProvider: firstString(source.web_research_provider),
     };
   } catch {
     return null;
@@ -222,6 +232,7 @@ export interface ChatRequest {
   threadId: string;
   message: string;
   requestId?: string;
+  runOptions?: RunOptions;
 }
 
 export async function submitChat(
@@ -230,7 +241,17 @@ export async function submitChat(
   return apiRequest(`/api/v1/threads/${encodeURIComponent(request.threadId)}/runs`, {
     method: "POST",
     body: JSON.stringify({
-      message: request.message, request_id: request.requestId || crypto.randomUUID(),
+      message: request.message,
+      request_id: request.requestId || crypto.randomUUID(),
+      ...(request.runOptions
+        ? {
+            run_options: {
+              web_research_mode: request.runOptions.webResearchMode,
+              enabled_mcp_tools: request.runOptions.enabledMcpTools,
+              enabled_subagents: request.runOptions.enabledSubagents,
+            },
+          }
+        : {}),
     }),
   });
 }
@@ -805,4 +826,360 @@ export async function submitMealFeedback(input: {
     }),
   });
   return normalizeFeedback(value, input.mealId, input.feedbackType);
+}
+
+function normalizeDiscoveredTool(value: unknown): DiscoveredMCPTool {
+  const rec = asRecord(value);
+  return {
+    name: firstString(rec.name) || "",
+    description: firstString(rec.description) || "",
+    inputSchema: asRecord(rec.input_schema),
+    annotations: asRecord(rec.annotations),
+    readOnlyAllowed: rec.read_only_allowed === true,
+    blockedReason: firstString(rec.blocked_reason),
+  };
+}
+
+function normalizeMCPServer(value: unknown): CustomMCPServer {
+  const rec = asRecord(unwrap(value));
+  return {
+    id: String(rec.id),
+    userId: firstNumber(rec.user_id) ?? 1,
+    name: firstString(rec.name) || "",
+    displayName: firstString(rec.display_name) || firstString(rec.name) || "",
+    endpoint: firstString(rec.endpoint) || "",
+    authHeaderName: firstString(rec.auth_header_name),
+    hasAuthSecret: rec.has_auth_secret === true,
+    authTokenMasked: firstString(rec.auth_token_masked),
+    accessMode: "read_only",
+    timeoutSeconds: firstNumber(rec.timeout_seconds) ?? 8,
+    enabled: rec.enabled !== false,
+    discoveredTools: asArray(rec.discovered_tools).map(normalizeDiscoveredTool),
+    enabledToolNames: stringList(rec.enabled_tool_names),
+    lastTestedAt: firstString(rec.last_tested_at),
+    lastTestStatus: firstString(rec.last_test_status),
+    lastTestError: firstString(rec.last_test_error),
+    version: firstNumber(rec.version) ?? 1,
+    createdAt: firstString(rec.created_at) || "",
+    updatedAt: firstString(rec.updated_at) || "",
+    deletedAt: firstString(rec.deleted_at),
+  };
+}
+
+function normalizeMCPTestResult(value: unknown): MCPConnectionTestResult {
+  const rec = asRecord(unwrap(value));
+  return {
+    status: firstString(rec.status) || "protocol_error",
+    message: firstString(rec.message) || "",
+    discoveredTools: asArray(rec.discovered_tools).map(normalizeDiscoveredTool),
+    allowedCount: firstNumber(rec.allowed_count) ?? 0,
+    blockedCount: firstNumber(rec.blocked_count) ?? 0,
+    testedAt: firstString(rec.tested_at) || "",
+  };
+}
+
+function normalizeSubagent(value: unknown): EffectiveSubagent {
+  const rec = asRecord(unwrap(value));
+  return {
+    id: firstString(rec.id),
+    name: firstString(rec.name) || "",
+    displayName: firstString(rec.display_name) || firstString(rec.name) || "",
+    description: firstString(rec.description) || "",
+    systemPrompt: firstString(rec.system_prompt) || "",
+    allowedTools: stringList(rec.allowed_tools),
+    staleTools: stringList(rec.stale_tools),
+    maxSteps: firstNumber(rec.max_steps) ?? 4,
+    enabled: rec.enabled !== false,
+    builtin: rec.builtin === true,
+    version: firstNumber(rec.version) ?? 1,
+    deletedAt: firstString(rec.deleted_at),
+  };
+}
+
+export async function getExtensionsCapabilities(): Promise<ExtensionsCapabilities> {
+  const rec = asRecord(await apiRequest<unknown>("/api/v1/extensions/capabilities"));
+  return {
+    webResearchEnabled: rec.web_research_enabled === true,
+    webResearchProvider: firstString(rec.web_research_provider) || "off",
+    maxMcpServers: firstNumber(rec.max_mcp_servers) ?? 10,
+    maxCustomSubagents: firstNumber(rec.max_custom_subagents) ?? 20,
+    mcpServerCount: firstNumber(rec.mcp_server_count) ?? 0,
+    customSubagentCount: firstNumber(rec.custom_subagent_count) ?? 0,
+  };
+}
+
+export async function getExtensionTools(): Promise<GroupedExtensionTools> {
+  const rec = asRecord(await apiRequest<unknown>("/api/v1/extensions/tools"));
+  const web = asRecord(rec.web_research);
+  const selectable = asRecord(rec.selectable_subagent_tools);
+  return {
+    webResearch: {
+      enabled: web.enabled === true,
+      provider: firstString(web.provider) || "off",
+      modes: stringList(web.modes) as WebResearchMode[],
+      tools: asArray(web.tools).map((item) => {
+        const entry = asRecord(item);
+        return {
+          name: firstString(entry.name) || "",
+          label: firstString(entry.label) || "",
+          description: firstString(entry.description) || "",
+        };
+      }),
+    },
+    externalMcp: asArray(rec.external_mcp).map((group) => {
+      const grp = asRecord(group);
+      return {
+        serverId: firstString(grp.server_id) || "",
+        name: firstString(grp.name) || "",
+        displayName: firstString(grp.display_name) || firstString(grp.name) || "",
+        tools: asArray(grp.tools).map((tool) => {
+          const item = asRecord(tool);
+          return {
+            fullName: firstString(item.full_name) || "",
+            name: firstString(item.name) || "",
+            description: firstString(item.description) || "",
+          };
+        }),
+      };
+    }),
+    subagents: asArray(rec.subagents).map(normalizeSubagent),
+    selectableSubagentTools: {
+      builtin: asArray(selectable.builtin).map((item) => {
+        const entry = asRecord(item);
+        return {
+          name: firstString(entry.name) || "",
+          label: firstString(entry.label) || firstString(entry.name) || "",
+          group: firstString(entry.group) || "只读工具",
+        };
+      }),
+      externalMcp: asArray(selectable.external_mcp).map((item) => {
+        const entry = asRecord(item);
+        return {
+          fullName: firstString(entry.full_name) || "",
+          serverName: firstString(entry.server_name) || "",
+          serverDisplayName: firstString(entry.server_display_name) || firstString(entry.server_name) || "",
+          name: firstString(entry.name) || "",
+          description: firstString(entry.description) || "",
+        };
+      }),
+    },
+  };
+}
+
+export async function listCustomMCPServers(options?: {
+  includeDeleted?: boolean;
+}): Promise<CustomMCPServer[]> {
+  const qs = options?.includeDeleted ? "?include_deleted=true" : "";
+  const data = asRecord(await apiRequest<unknown>(`/api/v1/extensions/mcp-servers${qs}`));
+  return asArray(data.items).map(normalizeMCPServer);
+}
+
+export async function createCustomMCPServer(input: {
+  name: string;
+  displayName: string;
+  endpoint: string;
+  authHeaderName?: string;
+  authToken?: string;
+  timeoutSeconds?: number;
+  enabled?: boolean;
+}): Promise<CustomMCPServer> {
+  const value = await apiRequest<unknown>("/api/v1/extensions/mcp-servers", {
+    method: "POST",
+    body: JSON.stringify({
+      name: input.name.trim(),
+      display_name: input.displayName.trim(),
+      endpoint: input.endpoint.trim(),
+      ...(input.authHeaderName?.trim() ? { auth_header_name: input.authHeaderName.trim() } : {}),
+      ...(input.authToken?.trim() ? { auth_token: input.authToken.trim() } : {}),
+      ...(input.timeoutSeconds !== undefined ? { timeout_seconds: input.timeoutSeconds } : {}),
+      enabled: input.enabled ?? true,
+    }),
+  });
+  return normalizeMCPServer(value);
+}
+
+export async function updateCustomMCPServer(
+  serverId: string,
+  input: {
+    expectedVersion: number;
+    displayName?: string;
+    endpoint?: string;
+    authHeaderName?: string;
+    authToken?: string;
+    clearAuth?: boolean;
+    timeoutSeconds?: number;
+    enabled?: boolean;
+    enabledToolNames?: string[];
+  },
+): Promise<CustomMCPServer> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/mcp-servers/${encodeURIComponent(serverId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        expected_version: input.expectedVersion,
+        ...(input.displayName !== undefined ? { display_name: input.displayName.trim() } : {}),
+        ...(input.endpoint !== undefined ? { endpoint: input.endpoint.trim() } : {}),
+        ...(input.authHeaderName !== undefined ? { auth_header_name: input.authHeaderName.trim() } : {}),
+        ...(input.authToken !== undefined && input.authToken.trim()
+          ? { auth_token: input.authToken.trim() }
+          : {}),
+        ...(input.clearAuth ? { clear_auth: true } : {}),
+        ...(input.timeoutSeconds !== undefined ? { timeout_seconds: input.timeoutSeconds } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(input.enabledToolNames !== undefined
+          ? { enabled_tool_names: input.enabledToolNames }
+          : {}),
+      }),
+    },
+  );
+  return normalizeMCPServer(value);
+}
+
+export async function deleteCustomMCPServer(
+  serverId: string,
+  expectedVersion?: number,
+): Promise<CustomMCPServer> {
+  const qs = expectedVersion !== undefined ? `?expected_version=${expectedVersion}` : "";
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/mcp-servers/${encodeURIComponent(serverId)}${qs}`,
+    { method: "DELETE" },
+  );
+  return normalizeMCPServer(value);
+}
+
+export async function restoreCustomMCPServer(serverId: string): Promise<CustomMCPServer> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/mcp-servers/${encodeURIComponent(serverId)}/restore`,
+    { method: "POST" },
+  );
+  return normalizeMCPServer(value);
+}
+
+export async function testCustomMCPServer(
+  serverId: string,
+): Promise<{ test: MCPConnectionTestResult; server: CustomMCPServer }> {
+  const rec = asRecord(
+    await apiRequest<unknown>(
+      `/api/v1/extensions/mcp-servers/${encodeURIComponent(serverId)}/test`,
+      { method: "POST" },
+    ),
+  );
+  return {
+    test: normalizeMCPTestResult(rec.test),
+    server: normalizeMCPServer(rec.server),
+  };
+}
+
+export async function testDraftCustomMCPServer(input: {
+  endpoint: string;
+  authHeaderName?: string;
+  authToken?: string;
+  timeoutSeconds?: number;
+  serverId?: string;
+}): Promise<MCPConnectionTestResult> {
+  const value = await apiRequest<unknown>("/api/v1/extensions/mcp-servers/test-draft", {
+    method: "POST",
+    body: JSON.stringify({
+      endpoint: input.endpoint.trim(),
+      ...(input.authHeaderName?.trim() ? { auth_header_name: input.authHeaderName.trim() } : {}),
+      ...(input.authToken?.trim() ? { auth_token: input.authToken.trim() } : {}),
+      ...(input.timeoutSeconds !== undefined ? { timeout_seconds: input.timeoutSeconds } : {}),
+      ...(input.serverId ? { server_id: input.serverId } : {}),
+    }),
+  });
+  return normalizeMCPTestResult(value);
+}
+
+export async function listSubagents(options?: {
+  includeDeleted?: boolean;
+}): Promise<EffectiveSubagent[]> {
+  const qs = options?.includeDeleted ? "?include_deleted=true" : "";
+  const rec = asRecord(await apiRequest<unknown>(`/api/v1/extensions/subagents${qs}`));
+  return asArray(rec.items).map(normalizeSubagent);
+}
+
+export async function createSubagent(input: {
+  name: string;
+  displayName: string;
+  description: string;
+  systemPrompt: string;
+  allowedTools: string[];
+  maxSteps?: number;
+  enabled?: boolean;
+}): Promise<EffectiveSubagent> {
+  const value = await apiRequest<unknown>("/api/v1/extensions/subagents", {
+    method: "POST",
+    body: JSON.stringify({
+      name: input.name.trim(),
+      display_name: input.displayName.trim(),
+      description: input.description.trim(),
+      system_prompt: input.systemPrompt.trim(),
+      allowed_tools: input.allowedTools,
+      max_steps: input.maxSteps ?? 4,
+      enabled: input.enabled ?? true,
+    }),
+  });
+  return normalizeSubagent(value);
+}
+
+export async function updateSubagent(
+  name: string,
+  input: {
+    expectedVersion: number;
+    displayName?: string;
+    description?: string;
+    systemPrompt?: string;
+    allowedTools?: string[];
+    maxSteps?: number;
+    enabled?: boolean;
+  },
+): Promise<EffectiveSubagent> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/subagents/${encodeURIComponent(name)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        expected_version: input.expectedVersion,
+        ...(input.displayName !== undefined ? { display_name: input.displayName.trim() } : {}),
+        ...(input.description !== undefined ? { description: input.description.trim() } : {}),
+        ...(input.systemPrompt !== undefined ? { system_prompt: input.systemPrompt.trim() } : {}),
+        ...(input.allowedTools !== undefined ? { allowed_tools: input.allowedTools } : {}),
+        ...(input.maxSteps !== undefined ? { max_steps: input.maxSteps } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+      }),
+    },
+  );
+  return normalizeSubagent(value);
+}
+
+export async function toggleSubagent(name: string, enabled: boolean): Promise<EffectiveSubagent> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/subagents/${encodeURIComponent(name)}/toggle`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  return normalizeSubagent(value);
+}
+
+export async function deleteSubagent(
+  name: string,
+  expectedVersion?: number,
+): Promise<EffectiveSubagent> {
+  const qs = expectedVersion !== undefined ? `?expected_version=${expectedVersion}` : "";
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/subagents/${encodeURIComponent(name)}${qs}`,
+    { method: "DELETE" },
+  );
+  return normalizeSubagent(value);
+}
+
+export async function restoreSubagent(name: string): Promise<EffectiveSubagent> {
+  const value = await apiRequest<unknown>(
+    `/api/v1/extensions/subagents/${encodeURIComponent(name)}/restore`,
+    { method: "POST" },
+  );
+  return normalizeSubagent(value);
 }

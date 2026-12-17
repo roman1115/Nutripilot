@@ -34,6 +34,7 @@ from nutripilot.infrastructure.diet_store import MemoryDietStore, _media_ids
 
 if TYPE_CHECKING:
     from nutripilot.application.diet_parsing import DietParsingService
+    from nutripilot.infrastructure.extensions_store import ExtensionsStore
     from nutripilot.tools.local.ports import LocalDataStore
 
 
@@ -44,6 +45,8 @@ class PurgeRequest(DietModel):
     memory_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
     plan_ids: Annotated[list[ShortText], Field(max_length=10000)] = Field(default_factory=list)
     target_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
+    mcp_server_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
+    subagent_ids: Annotated[list[UUID], Field(max_length=10000)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def bounded_selection(self) -> PurgeRequest:
@@ -54,6 +57,8 @@ class PurgeRequest(DietModel):
             self.memory_ids,
             self.plan_ids,
             self.target_ids,
+            self.mcp_server_ids,
+            self.subagent_ids,
         )
         if not 1 <= sum(len(group) for group in groups) <= 10000:
             raise ValueError("请选择1至10000个对象。")
@@ -64,10 +69,15 @@ class PurgeRequest(DietModel):
 
 class DietPrivacyService:
     def __init__(
-        self, parser: DietParsingService, *, data_store: LocalDataStore | None = None
+        self,
+        parser: DietParsingService,
+        *,
+        data_store: LocalDataStore | None = None,
+        extensions_store: ExtensionsStore | None = None,
     ) -> None:
         self.parser, self.diet, self.jobs = parser, parser.diet, parser.jobs
         self.data_store = data_store or parser.data_store
+        self.extensions_store = extensions_store
         self.files = PrivateFiles(
             Path(parser.settings.diet_export_root)
             if parser.settings.diet_export_root
@@ -79,11 +89,18 @@ class DietPrivacyService:
 
     async def cleanup(self) -> None:
         now = self.diet.clock()
-        owners = await self.diet.store.list_users(self._cleanup_owner, 20)
-        if not owners:
+        diet_owners = await self.diet.store.list_users(self._cleanup_owner, 20)
+        if not diet_owners:
             self._cleanup_owner = 0
+        extra_owners = (
+            await self.extensions_store.list_expired_deleted_users(now)
+            if self.extensions_store is not None
+            else []
+        )
+        owners = sorted(set(diet_owners) | set(extra_owners))
         for owner in owners:
-            self._cleanup_owner = owner
+            if owner in diet_owners:
+                self._cleanup_owner = owner
             pending_media: list[UUID] = []
             async with self.diet.store.transaction(
                 owner, default_timezone=self.diet.default_timezone
@@ -106,10 +123,45 @@ class DietPrivacyService:
                                     }
                                 )
                             )
+                ext_purged = False
+                if self.extensions_store is not None:
+                    expired_mcp = await self.extensions_store.list_expired_deleted_mcp_servers(
+                        owner, now
+                    )
+                    for mcp_item in expired_mcp:
+                        await tx.purge_resource(
+                            ResourceRef(
+                                kind="custom_mcp_server",
+                                id=mcp_item.id,
+                                version=mcp_item.version,
+                            ),
+                            now,
+                        )
+                    if expired_mcp and isinstance(self.diet.store, MemoryDietStore):
+                        await self.extensions_store.purge_mcp_servers(
+                            owner, [item.id for item in expired_mcp]
+                        )
+                    expired_subs = await self.extensions_store.list_expired_deleted_subagents(
+                        owner, now
+                    )
+                    for sub_item in expired_subs:
+                        await tx.purge_resource(
+                            ResourceRef(
+                                kind="custom_subagent",
+                                id=sub_item.id,
+                                version=sub_item.version,
+                            ),
+                            now,
+                        )
+                    if expired_subs and isinstance(self.diet.store, MemoryDietStore):
+                        await self.extensions_store.purge_subagents(
+                            owner, [item.id for item in expired_subs]
+                        )
+                    ext_purged = bool(expired_mcp or expired_subs)
                 for log in expired:
                     if log.temporal.local_date:
                         await tx.set_day_status(log.temporal.local_date, "open")
-                if expired or expired_resources:
+                if expired or expired_resources or ext_purged:
                     await tx.advance_epoch()
                 assets = await tx.list_media(self._cleanup_media.get(owner))
                 if len(assets) == 100:
@@ -238,6 +290,23 @@ class DietPrivacyService:
                         "feedback.json",
                         [item.model_dump(mode="json") for item in feedback],
                     )
+                if self.extensions_store is not None:
+                    mcp_servers = await self.extensions_store.list_mcp_servers(
+                        job.user_id, include_deleted=True
+                    )
+                    subagents = await self.extensions_store.list_subagents(
+                        job.user_id, include_deleted=True
+                    )
+                    await asyncio.to_thread(
+                        archive.extra_json,
+                        "custom_mcp_servers.json",
+                        [item.to_export_dict() for item in mcp_servers],
+                    )
+                    await asyncio.to_thread(
+                        archive.extra_json,
+                        "custom_subagents.json",
+                        [item.to_export_dict() for item in subagents],
+                    )
                 checksum, size = await asyncio.to_thread(archive.finish)
         return ExportArtifact(
             storage_key=key,
@@ -341,6 +410,34 @@ class DietPrivacyService:
                 refs.append(ResourceRef(kind="user_memory", id=memory.id, version=memory.version))
             if request.memory_ids:
                 notices.append("永久清除已删除长期记忆条目，清除后不可恢复或从备份复活。")
+            for server_id in request.mcp_server_ids:
+                if self.extensions_store is None:
+                    raise DietError("DEPENDENCY_UNAVAILABLE", "扩展配置存储未就绪。")
+                server = await self.extensions_store.get_mcp_server(user_id, server_id)
+                if server is None:
+                    raise DietError("NOT_FOUND", "Custom MCP server not found.")
+                if server.deleted_at is None:
+                    raise DietError("PURGE_REQUIRES_DELETED", "请先删除自定义 MCP 服务器。")
+                refs.append(
+                    ResourceRef(
+                        kind="custom_mcp_server", id=server.id, version=server.version
+                    )
+                )
+            if request.mcp_server_ids:
+                notices.append("永久清除已删除自定义 MCP 服务器配置与加密凭据，清除后不可恢复。")
+            for subagent_id in request.subagent_ids:
+                if self.extensions_store is None:
+                    raise DietError("DEPENDENCY_UNAVAILABLE", "扩展配置存储未就绪。")
+                subagent = await self.extensions_store.get_subagent_by_id(user_id, subagent_id)
+                if subagent is None or subagent.is_builtin_override:
+                    raise DietError("NOT_FOUND", "Custom subagent not found.")
+                if subagent.deleted_at is None:
+                    raise DietError("PURGE_REQUIRES_DELETED", "请先删除自定义专家子代理。")
+                refs.append(
+                    ResourceRef(kind="custom_subagent", id=subagent.id, version=subagent.version)
+                )
+            if request.subagent_ids:
+                notices.append("永久清除已删除自定义专家子代理配置，清除后不可恢复或从备份复活。")
             for plan_id in request.plan_ids:
                 plan = await tx.get_plan(plan_id)
                 if plan is None:
@@ -491,6 +588,40 @@ class DietPrivacyService:
                                 "PURGE_REQUIRES_DELETED", "请先删除长期记忆，再核对永久清除影响。"
                             )
                         await self.data_store.purge_user_memories(user_id, [ref.uuid])
+                if (
+                    ref.kind == "custom_mcp_server"
+                    and self.extensions_store is not None
+                    and isinstance(self.diet.store, MemoryDietStore)
+                ):
+                    srv = await self.extensions_store.get_mcp_server(user_id, ref.uuid)
+                    if srv is not None:
+                        if srv.version != ref.version:
+                            raise DietError(
+                                "VERSION_CONFLICT", "Resource changed; review purge again."
+                            )
+                        if srv.deleted_at is None:
+                            raise DietError(
+                                "PURGE_REQUIRES_DELETED",
+                                "请先删除自定义 MCP 服务器，再核对永久清除影响。",
+                            )
+                        await self.extensions_store.purge_mcp_servers(user_id, [ref.uuid])
+                if (
+                    ref.kind == "custom_subagent"
+                    and self.extensions_store is not None
+                    and isinstance(self.diet.store, MemoryDietStore)
+                ):
+                    sub = await self.extensions_store.get_subagent_by_id(user_id, ref.uuid)
+                    if sub is not None and not sub.is_builtin_override:
+                        if sub.version != ref.version:
+                            raise DietError(
+                                "VERSION_CONFLICT", "Resource changed; review purge again."
+                            )
+                        if sub.deleted_at is None:
+                            raise DietError(
+                                "PURGE_REQUIRES_DELETED",
+                                "请先删除自定义专家子代理，再核对永久清除影响。",
+                            )
+                        await self.extensions_store.purge_subagents(user_id, [ref.uuid])
                 if log and log.temporal.local_date:
                     await tx.set_day_status(log.temporal.local_date, "open")
             media_refs = []

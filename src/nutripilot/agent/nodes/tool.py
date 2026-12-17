@@ -21,6 +21,7 @@ from nutripilot.agent.planning import (
 from nutripilot.agent.state import AgentState
 from nutripilot.agent.streaming import execute_tool_with_events
 from nutripilot.domain.enums import Intent, Phase
+from nutripilot.domain.extensions import RunOptions
 from nutripilot.domain.user_memory import ManageUserMemoryArgs, validate_user_memory_content
 from nutripilot.model_gateway.budget import current_budget
 from nutripilot.safety import has_dietary_conflict, merge_dietary_terms
@@ -35,19 +36,30 @@ from nutripilot.tools import (
 )
 from nutripilot.tools.errors import ToolRuntimeError
 from nutripilot.tools.local.models import CreateMealPlanArgs
+from nutripilot.tools.models import ToolDefinition
 from nutripilot.tracing import TraceRecorder
 
 if TYPE_CHECKING:
+    from nutripilot.agent.subagents.runner import SubagentRunner
     from nutripilot.application.diet_management import DietManagement
+    from nutripilot.tools.external_mcp.resolver import ScopedToolResolver
 
 
 class ToolExecutionNode:
     def __init__(
-        self, executor: ToolExecutor, recorder: TraceRecorder, diet: DietManagement | None = None,
+        self,
+        executor: ToolExecutor,
+        recorder: TraceRecorder,
+        diet: DietManagement | None = None,
+        *,
+        scoped_resolver: ScopedToolResolver | None = None,
+        subagent_runner: SubagentRunner | None = None,
     ) -> None:
         self.executor = executor
         self.recorder = recorder
         self.diet = diet
+        self.scoped_resolver = scoped_resolver
+        self.subagent_runner = subagent_runner
 
     async def run(self, state: AgentState) -> dict[str, Any]:
         calls = [ToolCall.model_validate(item) for item in state.get("pending_tool_calls", [])]
@@ -124,6 +136,7 @@ class ToolExecutionNode:
         plan_validation_error: PlanBuildError | None = None
         plan_quality = state.get("plan_quality")
         pending_calls: list[dict[str, Any]] = []
+        scoped_tools = await self._resolve_scoped_tools(state)
 
         for call in calls:
             if (
@@ -319,8 +332,28 @@ class ToolExecutionNode:
                 deadline_monotonic=budget.deadline if budget else None,
             )
             result = await execute_tool_with_events(
-                self.executor, call, context, execution_state, state=state
+                self.executor,
+                call,
+                context,
+                execution_state,
+                state=state,
+                scoped_tools=scoped_tools if scoped_tools else None,
             )
+            if (
+                call.name in {"web_search", "deep_research"}
+                and result.error is not None
+                and result.error.code in {"WEB_RESEARCH_TIMEOUT", "WEB_RESEARCH_UNAVAILABLE"}
+            ):
+                self.recorder.record(
+                    trace_id=state["trace_id"],
+                    thread_id=state["thread_id"],
+                    turn_id=state["turn_id"],
+                    user_id=state["user_id"],
+                    event_type="web_research.degraded",
+                    component=call.name,
+                    phase_before=state.get("phase"),
+                    payload={"error_code": result.error.code},
+                )
             if result.status is ToolStatus.CONFIRMATION_REQUIRED:
                 requires_confirmation = True
                 pending_calls = [call.model_dump(mode="json")]
@@ -506,6 +539,26 @@ class ToolExecutionNode:
             "step_count": execution_state.step_count,
             "tool_signatures": execution_state.signatures,
         }
+
+    async def _resolve_scoped_tools(self, state: AgentState) -> dict[str, ToolDefinition]:
+        raw_options = state.get("run_options")
+        if not raw_options:
+            return {}
+        run_options = RunOptions.model_validate(raw_options)
+        scoped: dict[str, ToolDefinition] = {}
+        if self.scoped_resolver is not None:
+            scoped.update(
+                await self.scoped_resolver.resolve_tools(
+                    user_id=state["user_id"], run_options=run_options
+                )
+            )
+        if self.subagent_runner is not None:
+            scoped.update(
+                await self.subagent_runner.resolve_tools(
+                    user_id=state["user_id"], run_options=run_options, state=state
+                )
+            )
+        return scoped
 
 
 def _extract_grounding(

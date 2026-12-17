@@ -105,12 +105,20 @@ def main() -> None:
                     preview = page.get_by_role("dialog").filter(has_text="确认变更")
                     expect(preview).to_contain_text("100")
                     preview.get_by_role("button", name="确认保存", exact=True).click()
+                    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+                    if top_nav.is_visible():
+                        top_nav.get_by_role("button", name="私人食谱", exact=True).click()
+                    else:
+                        page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
+                            "button", name="私人食谱", exact=True
+                        ).click()
                     page.get_by_role("button", name="个人食物", exact=True).click()
                     row = page.locator(".diet-food-list-item").filter(has_text=name)
                     expect(row).to_have_count(1)
                     row.get_by_role("button", name="删除食物", exact=True).click()
                     page.get_by_role("dialog").get_by_role("button", name="确认保存").click()
-                    page.get_by_role("button", name="数据管理", exact=True).click()
+                    page.get_by_role("button", name="设置", exact=True).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     management = page.get_by_role("region", name="数据管理")
                     trash = management.locator(".diet-trash-row").filter(has_text=name)
                     expect(trash).to_be_visible()
@@ -122,6 +130,12 @@ def main() -> None:
                     purge.get_by_role("button", name="永久清除", exact=True).click()
                     expect(trash).to_have_count(0)
 
+                    if top_nav.is_visible():
+                        top_nav.get_by_role("button", name="饮食记录", exact=True).click()
+                    else:
+                        page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
+                            "button", name="饮食记录", exact=True
+                        ).click()
                     page.get_by_role("button", name="记录与分析", exact=True).click()
                     page.get_by_role("button", name="文字与照片记餐", exact=True).click()
                     parse = page.get_by_role("dialog", name="文字与照片记餐")
