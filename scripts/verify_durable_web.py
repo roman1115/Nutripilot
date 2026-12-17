@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 from playwright.sync_api import Page, expect, sync_playwright
-from scripts.verify_web import navigate_view
+from scripts.verify_web import ensure_developer_mode, navigate_view
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -134,10 +134,12 @@ def main() -> None:
                                     ).json()["status"]
                                 )
 
+                            ensure_developer_mode(page, True)
+                            navigate_view(page, "对话")
                             runs.append(send(page, f"推荐午餐，并发验收{width}-1"))
                             urls.append(page.url)
                             composer.fill("保留草稿")
-                            for label in ("饮食偏好", "饮食计划", "执行记录", "质量评估", "对话"):
+                            for label in ("饮食偏好", "周餐单", "执行记录", "质量评估", "对话"):
                                 navigate_view(page, label)
                             expect(composer).to_have_value("保留草稿")
                             expect(page.get_by_role("button", name="停止生成")).to_be_visible()

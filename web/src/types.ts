@@ -1,6 +1,8 @@
 import type { PersonalMealOption } from "./features/diet/types";
 
-export type ViewKey = "chat" | "diet" | "recipes" | "profile" | "plans" | "traces" | "evaluations";
+export type ViewKey = "chat" | "diet" | "recipes" | "profile" | "plans" | "settings" | "traces" | "evaluations";
+
+export type SettingsTab = "general" | "extensions" | "data" | "developer";
 
 export type ConnectionState = "checking" | "online" | "offline";
 export type ActivityStatus = "waiting" | "running" | "success" | "error";

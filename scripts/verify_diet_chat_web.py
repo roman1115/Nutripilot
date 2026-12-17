@@ -81,7 +81,11 @@ def main() -> None:
                             page.screenshot(path=str(args.output_dir / f"{width}-preview.png"))
                             confirm.click()
                         else:
-                            page.get_by_role("button", name="关闭执行过程", exact=True).click()
+                            close_activity = page.get_by_role(
+                                "button", name="关闭执行过程", exact=True
+                            )
+                            if close_activity.is_visible():
+                                close_activity.click()
                             composer.fill("确认保存")
                             page.get_by_role("button", name="发送消息", exact=True).click()
                         expect(panel).not_to_be_visible(timeout=timeout)

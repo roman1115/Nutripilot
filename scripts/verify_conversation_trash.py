@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
-from scripts.verify_web import navigate_view, verify_chat_navigation
+from scripts.verify_web import ensure_developer_mode, navigate_view, verify_chat_navigation
 
 
 def main() -> None:
@@ -73,34 +73,48 @@ def main() -> None:
                         box = page.locator(selector).bounding_box()
                         assert box and box["x"] >= 0 and box["x"] + box["width"] <= width
                         assert box["y"] + box["height"] <= height
-                    trigger = page.get_by_role("button", name="功能导航", exact=True)
-                    navigation = page.get_by_role("navigation", name="主导航", exact=True)
-                    expect(navigation).not_to_be_visible()
-                    assert page.locator(".sidebar, .mobile-bottom-nav").count() == 0
+                    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+                    bottom_nav = page.get_by_role("navigation", name="底部导航", exact=True)
+                    connection_trigger = page.get_by_role("button", name="连接状态", exact=True)
+                    connection_popover = page.locator("#app-connection")
                     workspace_box = page.locator(".workspace").bounding_box()
-                    trigger_box = trigger.bounding_box()
                     assert workspace_box and workspace_box["x"] == 0
+                    if width > 900:
+                        expect(top_nav).to_be_visible()
+                        expect(bottom_nav).not_to_be_visible()
+                        expect(top_nav.get_by_role(
+                            "button", name="对话", exact=True,
+                        )).to_have_attribute("aria-current", "page")
+                        expect(
+                            top_nav.get_by_role("button", name="执行记录", exact=True)
+                        ).to_have_count(0)
+                    else:
+                        expect(top_nav).not_to_be_visible()
+                        expect(bottom_nav).to_be_visible()
+                        expect(bottom_nav.get_by_role(
+                            "button", name="对话", exact=True,
+                        )).to_have_attribute("aria-current", "page")
+                    expect(connection_popover).not_to_be_visible()
+                    trigger_box = connection_trigger.bounding_box()
                     assert trigger_box and trigger_box["x"] > width / 2
-                    trigger.focus()
+                    connection_trigger.focus()
                     page.keyboard.press("Enter")
-                    expect(navigation).to_be_visible()
-                    expect(navigation.get_by_role(
-                        "button", name="对话", exact=True,
-                    )).to_have_attribute("aria-current", "page")
+                    expect(connection_popover).to_be_visible()
                     page.screenshot(path=str(args.output_dir / f"navigation-{width}.png"))
                     page.keyboard.press("Escape")
-                    expect(navigation).not_to_be_visible()
-                    expect(trigger).to_be_focused()
-                    trigger.click()
+                    expect(connection_popover).not_to_be_visible()
+                    expect(connection_trigger).to_be_focused()
+                    connection_trigger.click()
+                    expect(connection_popover).to_be_visible()
                     page.get_by_role("textbox", name="发送给 NutriPilot 的消息").click()
-                    expect(navigation).not_to_be_visible()
+                    expect(connection_popover).not_to_be_visible()
+                    ensure_developer_mode(page, True)
                     for key, label in (
-                        ("profile", "饮食偏好"), ("plans", "饮食计划"),
+                        ("profile", "饮食偏好"), ("plans", "周餐单"),
                         ("traces", "执行记录"), ("evaluations", "质量评估"), ("chat", "对话"),
                     ):
                         navigate_view(page, label)
                         expect(page.locator(f".main-content.view-{key}")).to_be_visible()
-                        expect(navigation).not_to_be_visible()
                     expect(page.locator(".message-user")).to_contain_text(title)
                     if width < 1100:
                         page.get_by_role("button", name="历史会话", exact=True).click()
@@ -172,9 +186,9 @@ def main() -> None:
                         assert page.evaluate(
                             "document.documentElement.scrollWidth <= window.innerWidth"
                         )
-                        trigger.click()
-                        expect(navigation).to_be_visible()
-                        box = page.locator("#app-navigation").bounding_box()
+                        connection_trigger.click()
+                        expect(connection_popover).to_be_visible()
+                        box = connection_popover.bounding_box()
                         assert box
                         assert box["x"] >= 0 and box["x"] + box["width"] <= viewport[0]
                         assert box["y"] >= 0 and box["y"] + box["height"] <= viewport[1]

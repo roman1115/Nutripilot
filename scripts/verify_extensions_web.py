@@ -17,8 +17,11 @@ def record_error(errors: list[str], error: Error) -> None:
 
 
 def navigate_view(page: Page, label: str) -> None:
-    page.get_by_role("button", name="功能导航", exact=True).click()
-    page.get_by_role("navigation", name="主导航", exact=True).get_by_role(
+    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+    if top_nav.is_visible():
+        top_nav.get_by_role("button", name=label, exact=True).click()
+        return
+    page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
         "button", name=label, exact=True
     ).click()
 
@@ -62,19 +65,20 @@ def main() -> None:
                     page.goto(args.base_url + "/#chat")
                     page.wait_for_load_state("networkidle")
 
-                    # 1. #profile -> MCP 与子代理 tab
-                    navigate_view(page, "饮食偏好")
+                    # 1. #settings -> MCP 与子代理 tab
+                    page.get_by_role("button", name="设置", exact=True).click()
                     page.get_by_role("tab", name="MCP 与子代理", exact=True).click()
                     panel = page.locator(".extensions-panel")
                     expect(panel).to_be_visible(timeout=10000)
                     expect(panel).to_contain_text("联网研究后端状态")
                     expect(panel).to_contain_text("自定义只读 MCP Server")
                     assert_no_horizontal_overflow(page)
-                    checks.append("profile extensions tab rendered read-only web research status")
+                    checks.append("settings extensions tab rendered read-only web research status")
 
-                    # Create MCP server + test-draft discovery
+                    # Create MCP server + test-draft discovery in drawer
                     panel.get_by_role("button", name="新增只读 MCP", exact=True).click()
-                    mcp_form = panel.locator("form.extension-form-card")
+                    mcp_form = page.get_by_role("dialog", name="新增自定义只读 MCP", exact=True)
+                    expect(mcp_form).to_be_visible()
                     mcp_form.get_by_label("服务标识（英文/数字/_/-）", exact=True).fill(mcp_name)
                     mcp_form.get_by_label("显示名称", exact=True).fill(mcp_display)
                     mcp_form.get_by_label("Streamable HTTP Endpoint", exact=True).fill(args.mcp_url)
@@ -118,7 +122,8 @@ def main() -> None:
 
                     # Custom subagent create + soft delete + restore
                     panel.get_by_role("button", name="新建自定义子代理", exact=True).click()
-                    sub_form = panel.locator("form.extension-form-card")
+                    sub_form = page.get_by_role("dialog", name="新建自定义只读子代理", exact=True)
+                    expect(sub_form).to_be_visible()
                     sub_form.get_by_label("唯一标识（小写字母/数字/_）", exact=True).fill(sub_name)
                     sub_form.get_by_label("显示名称", exact=True).fill(sub_display)
                     sub_form.get_by_label(
@@ -204,8 +209,8 @@ def main() -> None:
                         "chat web toggle, extension capsule, and unverified citation links verified"
                     )
 
-                    # 3. Soft delete extensions -> #diet DataManagement purge
-                    navigate_view(page, "饮食偏好")
+                    # 3. Soft delete extensions -> #settings DataManagement purge
+                    page.get_by_role("button", name="设置", exact=True).click()
                     page.get_by_role("tab", name="MCP 与子代理", exact=True).click()
                     panel.locator(".memory-card", has_text=mcp_display).get_by_role(
                         "button", name="删除", exact=True
@@ -214,10 +219,7 @@ def main() -> None:
                         "button", name="删除", exact=True
                     ).click()
 
-                    navigate_view(page, "饮食记录")
-                    page.get_by_role("navigation", name="饮食视图").get_by_role(
-                        "button", name="数据管理", exact=True
-                    ).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     dm = page.locator("section[aria-label='数据管理']")
                     expect(dm).to_be_visible(timeout=10000)
                     expect(dm).to_contain_text("自定义 MCP 回收站")

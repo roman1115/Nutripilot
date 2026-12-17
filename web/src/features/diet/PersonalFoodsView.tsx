@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ArchiveRestore, Edit3, Eye, Plus, Trash2, X } from "lucide-react";
+import { ArchiveRestore, Edit3, Eye, Plus, Salad, Trash2 } from "lucide-react";
 import { ErrorNotice, LoadingState } from "../../components/Common";
+import { Drawer, FormCard } from "../../components/ui";
 import { PrivateImages } from "./PrivateImages";
 import { dietWrite, loadPersonalFoods } from "./api";
 import { nutrients, rangeText } from "./types";
@@ -37,7 +38,6 @@ export function PersonalFoodsView({ onPreview, revision, online }: { onPreview: 
 }
 
 export function FoodEditor({ food, label, onClose, onPreview }: { food?: PersonalFood; label?: LabelProposal; onClose: () => void; onPreview: (preview: Preview) => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState(food?.name || label?.name || "");
   const [brand, setBrand] = useState(food?.brand || label?.brand || "");
   const [basis, setBasis] = useState(food?.evidence.basis_quantity || (label ? ["per_100g", "per_serving"].includes(label.basis) ? label.basis : "" : "per_100g"));
@@ -51,7 +51,6 @@ export function FoodEditor({ food, label, onClose, onPreview }: { food?: Persona
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const key = useRef(crypto.randomUUID());
-  useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close(); }, []);
   const submit = async () => {
     setBusy(true); setError(null);
     try {
@@ -63,26 +62,58 @@ export function FoodEditor({ food, label, onClose, onPreview }: { food?: Persona
     setAllergens((current) => current.map((fact, offset) => offset === index ? { ...fact, ...changes } : fact));
     key.current = crypto.randomUUID();
   };
-  return <dialog ref={dialog} className="diet-dialog" aria-labelledby="personal-food-title" onCancel={(event) => { if (busy) event.preventDefault(); else onClose(); }}>
-    <div className="diet-dialog-heading"><h2 id="personal-food-title">{food ? "修改食物资料" : "添加个人食物"}</h2><button className="icon-button" title="关闭食物编辑" aria-label="关闭食物编辑" disabled={busy} onClick={onClose}><X size={18} /></button></div>
-    {error && <ErrorNotice message={error} />}
-    {label && <><PrivateImages ids={label.media_ids} /><p className="diet-warning">模型提议尚未经本人核对；未知值保持未知，标签口径不等于个人摄入。</p></>}
-    <form onSubmit={(event) => { event.preventDefault(); void submit(); }} onChange={() => { key.current = crypto.randomUUID(); }}>
-      <div className="diet-form-grid">
-        <label className="field"><span>食物名称</span><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} /></label>
-        <label className="field"><span>品牌</span><input maxLength={120} value={brand} onChange={(event) => setBrand(event.target.value)} /></label>
-        <label className="field"><span>资料口径</span><select aria-label="资料口径" required value={basis} onChange={(event) => setBasis(event.target.value)}><option value="">请核对口径（不将毫升当克）</option><option value="per_100g">每100克</option><option value="per_serving">每份</option></select></label>
-        <label className="field"><span>食品状态</span><select aria-label="食品状态" value={state} onChange={(event) => setState(event.target.value)}><option value="unknown">未知</option><option value="as_sold">销售状态</option><option value="raw">生</option><option value="cooked">熟</option></select></label>
-        <label className="field"><span>每份克重（可留空）</span><input inputMode="decimal" pattern="(0|[1-9][0-9]*)(\.[0-9]{1,6})?" value={servingGrams} onChange={(event) => setServingGrams(event.target.value)} /></label>
-        <label className="field"><span>资料来源</span><select aria-label="资料来源" value={source} onChange={(event) => setSource(event.target.value)}><option value="user_report">本人提供</option><option value="manual_label">手填包装标签</option></select></label>
-      </div>
-      <label className="field"><span>来源说明或标签原文</span><textarea required value={note} maxLength={2000} onChange={(event) => setNote(event.target.value)} /></label>
-      <div className="diet-goal-fields">{(Object.keys(nutrients) as Nutrient[]).map((field) => <fieldset key={field}><legend><label><input type="checkbox" checked={values[field].known} onChange={(event) => setValues((current) => ({ ...current, [field]: { ...current[field], known: event.target.checked } }))} />{nutrients[field].name} ({nutrients[field].unit})</label></legend><div className="diet-form-grid">{(["lower", "upper"] as const).map((edge) => <label className="field" key={edge}><span>{edge === "lower" ? "下限或固定值" : "上限"}</span><input inputMode="decimal" value={values[field][edge]} disabled={!values[field].known} required={values[field].known && edge === "lower"} pattern="(0|[1-9][0-9]*)(\.[0-9]{1,6})?" onChange={(event) => setValues((current) => ({ ...current, [field]: { ...current[field], [edge]: event.target.value } }))} /></label>)}</div></fieldset>)}</div>
-      <div className="diet-section-heading"><h3>过敏原事实</h3><button type="button" className="button button-secondary" onClick={() => { setAllergens((current) => [...current, { name: "", state: "unknown", evidence_ref: null, explanation: "" }]); key.current = crypto.randomUUID(); }}><Plus size={16} />添加过敏原</button></div>
-      {allergens.map((fact, index) => <fieldset className="diet-item-fields" key={index}><legend>过敏原 {index + 1}</legend><div className="diet-form-grid"><label className="field"><span>过敏原名称</span><input required maxLength={120} value={fact.name} onChange={(event) => updateAllergen(index, { name: event.target.value })} /></label><label className="field"><span>食品过敏原状态</span><select value={fact.state} onChange={(event) => updateAllergen(index, { state: event.target.value })}><option value="unknown">未知</option><option value="known_present">含有</option><option value="known_absent">明确不含</option></select></label><label className="field"><span>过敏原依据引用</span><input required={fact.state !== "unknown"} maxLength={120} value={fact.evidence_ref || ""} onChange={(event) => updateAllergen(index, { evidence_ref: event.target.value || null })} /></label><label className="field"><span>过敏原依据说明</span><input maxLength={500} value={fact.explanation} onChange={(event) => updateAllergen(index, { explanation: event.target.value })} /></label></div><button type="button" className="icon-button" title="移除过敏原" aria-label={`移除过敏原${index + 1}`} onClick={() => { setAllergens((current) => current.filter((_, offset) => offset !== index)); key.current = crypto.randomUUID(); }}><Trash2 size={17} /></button></fieldset>)}
-      <p className="muted">未填写的营养与过敏原事实保持未知。</p>
-      {label && <label><input type="checkbox" required checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} />已逐项核对原图、单位和标签口径</label>}
-      <div className="modal-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>取消</button><button type="submit" className="button button-primary" disabled={busy || (!!label && !reviewed)}><Eye size={16} />查看食物预览</button></div>
-    </form>
-  </dialog>;
+  const knownNutrientCount = Object.values(values).filter((item) => item.known).length;
+
+  return (
+    <Drawer
+      title={food ? "修改食物资料" : "添加个人食物"}
+      subtitle="按实际口径与标签来源记录食物；未填写的营养和过敏原事实保持未知。"
+      icon={<Salad size={18} />}
+      size="lg"
+      busy={busy}
+      closeLabel="关闭食物编辑"
+      onClose={onClose}
+      onSubmit={(event) => { event.preventDefault(); void submit(); }}
+      onFormChange={() => { key.current = crypto.randomUUID(); }}
+      footerMeta={<span>已填写 {knownNutrientCount} 项营养 · {allergens.length} 条过敏原</span>}
+      footerActions={
+        <>
+          <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="button button-primary" disabled={busy || (!!label && !reviewed)}><Eye size={16} />查看食物预览</button>
+        </>
+      }
+    >
+      {error && <ErrorNotice message={error} />}
+      {label && <><PrivateImages ids={label.media_ids} /><p className="diet-warning">模型提议尚未经本人核对；未知值保持未知，标签口径不等于个人摄入。</p></>}
+
+      <FormCard step={1} title="基础资料与来源" description="明确食物口径与生熟状态，确保后续记餐换算准确。">
+        <div className="diet-form-grid">
+          <label className="field"><span>食物名称</span><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label className="field"><span>品牌</span><input maxLength={120} value={brand} onChange={(event) => setBrand(event.target.value)} /></label>
+          <label className="field"><span>资料口径</span><select aria-label="资料口径" required value={basis} onChange={(event) => setBasis(event.target.value)}><option value="">请核对口径（不将毫升当克）</option><option value="per_100g">每100克</option><option value="per_serving">每份</option></select></label>
+          <label className="field"><span>食品状态</span><select aria-label="食品状态" value={state} onChange={(event) => setState(event.target.value)}><option value="unknown">未知</option><option value="as_sold">销售状态</option><option value="raw">生</option><option value="cooked">熟</option></select></label>
+          <label className="field"><span>每份克重（可留空）</span><input inputMode="decimal" pattern="(0|[1-9][0-9]*)(\.[0-9]{1,6})?" value={servingGrams} onChange={(event) => setServingGrams(event.target.value)} /></label>
+          <label className="field"><span>资料来源</span><select aria-label="资料来源" value={source} onChange={(event) => setSource(event.target.value)}><option value="user_report">本人提供</option><option value="manual_label">手填包装标签</option></select></label>
+        </div>
+        <label className="field"><span>来源说明或标签原文</span><textarea required value={note} maxLength={2000} onChange={(event) => setNote(event.target.value)} /></label>
+      </FormCard>
+
+      <FormCard step={2} title="营养成分（按所选口径）" description="勾选已知项填入数值或区间，其余保持未知。">
+        <div className="diet-goal-fields">{(Object.keys(nutrients) as Nutrient[]).map((field) => <fieldset key={field}><legend><label><input type="checkbox" checked={values[field].known} onChange={(event) => setValues((current) => ({ ...current, [field]: { ...current[field], known: event.target.checked } }))} />{nutrients[field].name} ({nutrients[field].unit})</label></legend><div className="diet-form-grid">{(["lower", "upper"] as const).map((edge) => <label className="field" key={edge}><span>{edge === "lower" ? "下限或固定值" : "上限"}</span><input inputMode="decimal" value={values[field][edge]} disabled={!values[field].known} required={values[field].known && edge === "lower"} pattern="(0|[1-9][0-9]*)(\.[0-9]{1,6})?" onChange={(event) => setValues((current) => ({ ...current, [field]: { ...current[field], [edge]: event.target.value } }))} /></label>)}</div></fieldset>)}</div>
+      </FormCard>
+
+      <FormCard
+        step={3}
+        title="过敏原事实"
+        description="明确标记含有、明确不含或保持未知。"
+        action={
+          <button type="button" className="button button-secondary button-compact" onClick={() => { setAllergens((current) => [...current, { name: "", state: "unknown", evidence_ref: null, explanation: "" }]); key.current = crypto.randomUUID(); }}><Plus size={15} />添加过敏原</button>
+        }
+      >
+        {allergens.map((fact, index) => <fieldset className="diet-item-fields" key={index}><legend>过敏原 {index + 1}</legend><div className="diet-form-grid"><label className="field"><span>过敏原名称</span><input required maxLength={120} value={fact.name} onChange={(event) => updateAllergen(index, { name: event.target.value })} /></label><label className="field"><span>食品过敏原状态</span><select value={fact.state} onChange={(event) => updateAllergen(index, { state: event.target.value })}><option value="unknown">未知</option><option value="known_present">含有</option><option value="known_absent">明确不含</option></select></label><label className="field"><span>过敏原依据引用</span><input required={fact.state !== "unknown"} maxLength={120} value={fact.evidence_ref || ""} onChange={(event) => updateAllergen(index, { evidence_ref: event.target.value || null })} /></label><label className="field"><span>过敏原依据说明</span><input maxLength={500} value={fact.explanation} onChange={(event) => updateAllergen(index, { explanation: event.target.value })} /></label></div><button type="button" className="icon-button" title="移除过敏原" aria-label={`移除过敏原${index + 1}`} onClick={() => { setAllergens((current) => current.filter((_, offset) => offset !== index)); key.current = crypto.randomUUID(); }}><Trash2 size={17} /></button></fieldset>)}
+        {!allergens.length && <p className="muted">暂未添加过敏原条目，未填写的事实保持未知。</p>}
+        {label && <label className="diet-auth-box"><input type="checkbox" required checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} /><span>已逐项核对原图、单位和标签口径</span></label>}
+      </FormCard>
+    </Drawer>
+  );
 }

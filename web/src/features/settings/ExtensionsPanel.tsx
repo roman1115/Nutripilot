@@ -10,13 +10,15 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Wrench,
-  X,
 } from "lucide-react";
 import { ErrorNotice, LoadingState } from "../../components/Common";
+import { Drawer, FormCard, Switch } from "../../components/ui";
 import {
   createCustomMCPServer,
   createSubagent,
@@ -58,6 +60,27 @@ const blockedReasonLabels: Record<string, string> = {
   non_readonly_annotation: "非只读注解（readOnlyHint=false / destructiveHint=true）",
   write_like_tool_name: "命名含写/执行动词，已被两层门禁阻断",
 };
+
+const mcpTimeoutPresets = [5, 8, 15] as const;
+
+const subagentTemplates = [
+  {
+    label: "配料对比专员",
+    name: "ingredient_scout",
+    displayName: "配料对比专员",
+    description: "对比市售食品配料表、营养标签与常见替代品的只读顾问，区分库内已验证资料与外部参考线索。",
+    systemPrompt:
+      "你是只读食品配料与营养标签对比助手。优先核查用户的过敏原、忌口及个人饮食档案，明确区分站内已验证营养资料与网络检索线索，绝不编造缺失营养数值。",
+  },
+  {
+    label: "外食控卡顾问",
+    name: "dining_out_advisor",
+    displayName: "外食控卡顾问",
+    description: "协助分析餐厅点餐搭配、估算隐性油脂与钠含量并给出更均衡替代选择的只读顾问。",
+    systemPrompt:
+      "你是只读外食搭配与点餐建议助手。结合用户健康目标和过敏原限制给出清淡、均衡的点餐调整建议；对于外食估算数值，必须诚实说明不确定性与估算依据。",
+  },
+] as const;
 
 interface MCPFormState {
   id: string | null;
@@ -126,6 +149,7 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
 
   const [mcpFormOpen, setMcpFormOpen] = useState(false);
   const [mcpForm, setMcpForm] = useState<MCPFormState>(emptyMCPForm);
+  const [mcpFormError, setMcpFormError] = useState<string | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [draftTestResult, setDraftTestResult] = useState<MCPConnectionTestResult | null>(null);
   const [toolSelections, setToolSelections] = useState<Record<string, string[]>>({});
@@ -133,6 +157,8 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
 
   const [subFormOpen, setSubFormOpen] = useState(false);
   const [subForm, setSubForm] = useState<SubagentFormState>(emptySubagentForm);
+  const [subFormError, setSubFormError] = useState<string | null>(null);
+  const [subToolQuery, setSubToolQuery] = useState("");
   const [subBusy, setSubBusy] = useState(false);
   const [subItemBusyName, setSubItemBusyName] = useState<string | null>(null);
 
@@ -176,17 +202,39 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
   );
 
   const builtinToolsGrouped = useMemo(() => {
+    const query = subToolQuery.trim().toLowerCase();
     const groups = new Map<string, Array<{ name: string; label: string }>>();
     for (const item of groupedTools?.selectableSubagentTools.builtin ?? []) {
+      if (
+        query &&
+        !item.label.toLowerCase().includes(query) &&
+        !item.name.toLowerCase().includes(query) &&
+        !item.group.toLowerCase().includes(query)
+      ) {
+        continue;
+      }
       const bucket = groups.get(item.group) ?? [];
       bucket.push({ name: item.name, label: item.label });
       groups.set(item.group, bucket);
     }
     return Array.from(groups.entries());
-  }, [groupedTools]);
+  }, [groupedTools, subToolQuery]);
+
+  const filteredExternalMcpTools = useMemo(() => {
+    const query = subToolQuery.trim().toLowerCase();
+    const all = groupedTools?.selectableSubagentTools.externalMcp ?? [];
+    if (!query) return all;
+    return all.filter(
+      (tool) =>
+        tool.name.toLowerCase().includes(query) ||
+        tool.serverDisplayName.toLowerCase().includes(query) ||
+        tool.fullName.toLowerCase().includes(query),
+    );
+  }, [groupedTools, subToolQuery]);
 
   const openCreateMCP = () => {
     setMcpForm(emptyMCPForm);
+    setMcpFormError(null);
     setDraftTestResult(null);
     setMcpFormOpen(true);
   };
@@ -206,17 +254,18 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
       timeoutSeconds: srv.timeoutSeconds,
       enabled: srv.enabled,
     });
+    setMcpFormError(null);
     setDraftTestResult(null);
     setMcpFormOpen(true);
   };
 
   const handleTestDraftMCP = async () => {
     if (!mcpForm.endpoint.trim()) {
-      setError("请先填写远程 Streamable HTTP MCP 地址。");
+      setMcpFormError("请先填写远程 Streamable HTTP MCP 地址。");
       return;
     }
     setMcpBusy(true);
-    setError(null);
+    setMcpFormError(null);
     try {
       const result = await testDraftCustomMCPServer({
         endpoint: mcpForm.endpoint,
@@ -227,7 +276,7 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
       });
       setDraftTestResult(result);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "连接测试失败");
+      setMcpFormError(caught instanceof Error ? caught.message : "连接测试失败");
     } finally {
       setMcpBusy(false);
     }
@@ -236,6 +285,7 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
   const handleSaveMCP = async (event: React.FormEvent) => {
     event.preventDefault();
     setMcpBusy(true);
+    setMcpFormError(null);
     setError(null);
     setNotice(null);
     try {
@@ -266,12 +316,12 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
             ? { authHeaderName: mcpForm.authHeaderName, authToken: mcpForm.authToken }
             : {}),
         });
-        setNotice(`已添加自定义只读 MCP「${mcpForm.displayName}」，请点击「测试连接并发现工具」拉取可用工具。`);
+        setNotice(`已添加自定义只读 MCP「${mcpForm.displayName}」，请点击「测试发现」拉取可用工具。`);
       }
       setMcpFormOpen(false);
       await load();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "保存自定义 MCP 失败");
+      setMcpFormError(caught instanceof Error ? caught.message : "保存自定义 MCP 失败");
     } finally {
       setMcpBusy(false);
     }
@@ -345,6 +395,8 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
 
   const openCreateSubagent = () => {
     setSubForm(emptySubagentForm);
+    setSubFormError(null);
+    setSubToolQuery("");
     setSubFormOpen(true);
   };
 
@@ -360,12 +412,15 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
       allowedTools: [...agent.allowedTools],
       enabled: agent.enabled,
     });
+    setSubFormError(null);
+    setSubToolQuery("");
     setSubFormOpen(true);
   };
 
   const handleSaveSubagent = async (event: React.FormEvent) => {
     event.preventDefault();
     setSubBusy(true);
+    setSubFormError(null);
     setError(null);
     setNotice(null);
     try {
@@ -395,7 +450,7 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
       setSubFormOpen(false);
       await load();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "保存子代理失败");
+      setSubFormError(caught instanceof Error ? caught.message : "保存子代理失败");
     } finally {
       setSubBusy(false);
     }
@@ -509,190 +564,35 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
               />
               显示已删除（7天恢复）
             </label>
-            <button className="button button-primary button-compact" type="button" onClick={openCreateMCP}>
+            <button
+              className="button button-primary button-compact"
+              type="button"
+              disabled={connection !== "online"}
+              onClick={openCreateMCP}
+            >
               <Plus size={14} />
               新增只读 MCP
             </button>
           </div>
         </div>
 
-        {mcpFormOpen ? (
-          <form className="extension-form-card" onSubmit={(event) => void handleSaveMCP(event)}>
-            <div className="extension-form-header">
-              <strong>{mcpForm.id ? "编辑自定义只读 MCP" : "新增自定义只读 MCP"}</strong>
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="关闭 MCP 表单"
-                onClick={() => setMcpFormOpen(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="extension-form-grid">
-              <label className="field">
-                <span>服务标识（英文/数字/_/-）</span>
-                <input
-                  type="text"
-                  required
-                  disabled={Boolean(mcpForm.id)}
-                  pattern="[A-Za-z0-9_-]{2,64}"
-                  placeholder="例如 amap"
-                  value={mcpForm.name}
-                  onChange={(event) => setMcpForm((prev) => ({ ...prev, name: event.target.value }))}
-                />
-              </label>
-              <label className="field">
-                <span>显示名称</span>
-                <input
-                  type="text"
-                  required
-                  maxLength={80}
-                  placeholder="例如 高德生活天气"
-                  value={mcpForm.displayName}
-                  onChange={(event) => setMcpForm((prev) => ({ ...prev, displayName: event.target.value }))}
-                />
-              </label>
-              <label className="field extension-span-2">
-                <span>Streamable HTTP Endpoint</span>
-                <input
-                  type="url"
-                  required
-                  maxLength={512}
-                  placeholder="https://mcp.example.com/mcp"
-                  value={mcpForm.endpoint}
-                  onChange={(event) => setMcpForm((prev) => ({ ...prev, endpoint: event.target.value }))}
-                />
-              </label>
-              <label className="field">
-                <span>请求超时（1–20 秒）</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  step={0.5}
-                  value={mcpForm.timeoutSeconds}
-                  onChange={(event) =>
-                    setMcpForm((prev) => ({ ...prev, timeoutSeconds: Number(event.target.value) || 8 }))
-                  }
-                />
-              </label>
-              <div className="field extension-checkbox-field">
-                <span>启用状态与鉴权</span>
-                <div className="memory-card-actions">
-                  <label className="memory-deleted-toggle">
-                    <input
-                      type="checkbox"
-                      checked={mcpForm.enabled}
-                      onChange={(event) =>
-                        setMcpForm((prev) => ({ ...prev, enabled: event.target.checked }))
-                      }
-                    />
-                    启用该服务器
-                  </label>
-                  <label className="memory-deleted-toggle">
-                    <input
-                      type="checkbox"
-                      checked={mcpForm.useAuth}
-                      onChange={(event) =>
-                        setMcpForm((prev) => ({
-                          ...prev,
-                          useAuth: event.target.checked,
-                          clearAuth: !event.target.checked && prev.hasExistingSecret,
-                        }))
-                      }
-                    />
-                    携带鉴权 Header
-                  </label>
-                </div>
-              </div>
-              {mcpForm.useAuth ? (
-                <>
-                  <label className="field">
-                    <span>Header 名称</span>
-                    <input
-                      type="text"
-                      required={!mcpForm.clearAuth}
-                      placeholder="Authorization 或 X-API-Key"
-                      value={mcpForm.authHeaderName}
-                      onChange={(event) =>
-                        setMcpForm((prev) => ({ ...prev, authHeaderName: event.target.value }))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>
-                      Token{mcpForm.id && mcpForm.hasExistingSecret ? "（留空保留原加密密钥）" : ""}
-                    </span>
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      required={!mcpForm.id && !mcpForm.clearAuth}
-                      placeholder={mcpForm.hasExistingSecret ? "已存储掩码密钥，输入新值可覆盖" : "Bearer ..."}
-                      value={mcpForm.authToken}
-                      onChange={(event) =>
-                        setMcpForm((prev) => ({ ...prev, authToken: event.target.value }))
-                      }
-                    />
-                  </label>
-                  {mcpForm.id && mcpForm.hasExistingSecret ? (
-                    <label className="memory-deleted-toggle extension-span-2">
-                      <input
-                        type="checkbox"
-                        checked={mcpForm.clearAuth}
-                        onChange={(event) =>
-                          setMcpForm((prev) => ({ ...prev, clearAuth: event.target.checked }))
-                        }
-                      />
-                      清除已有鉴权凭据
-                    </label>
-                  ) : null}
-                </>
-              ) : null}
-            </div>
-
-            {draftTestResult ? (
-              <div className="extension-test-preview" role="status">
-                <strong>
-                  预检结果：{mcpStatusLabels[draftTestResult.status] || draftTestResult.status}
-                </strong>
-                <p>{draftTestResult.message}</p>
-                {draftTestResult.discoveredTools.length ? (
-                  <div className="tag-row">
-                    {draftTestResult.discoveredTools.map((tool) => (
-                      <span
-                        key={tool.name}
-                        className={tool.readOnlyAllowed ? "tag-allowed" : "tag-blocked"}
-                      >
-                        {tool.name}
-                        {tool.readOnlyAllowed ? " · 只读通过" : " · 已拦截"}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            <div className="modal-actions">
-              <button
-                className="button button-secondary"
-                type="button"
-                disabled={mcpBusy}
-                onClick={() => void handleTestDraftMCP()}
-              >
-                {mcpBusy ? <LoaderCircle size={15} className="spin" /> : <Wrench size={15} />}
-                测试连接并发现工具
-              </button>
-              <button className="button button-primary" type="submit" disabled={mcpBusy}>
-                {mcpBusy ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}
-                保存 MCP
-              </button>
-            </div>
-          </form>
-        ) : null}
-
         {!servers.length ? (
-          <p className="muted">暂未配置自定义只读 MCP Server。可点击右上角新增并自动发现外部只读工具。</p>
+          <div className="extension-empty-card">
+            <Plug size={22} aria-hidden="true" />
+            <div>
+              <strong>暂未配置自定义只读 MCP Server</strong>
+              <p>可接入外部食品数据库、当季食材或营养百科的 Streamable HTTP 只读工具。</p>
+            </div>
+            <button
+              className="button button-secondary button-compact"
+              type="button"
+              disabled={connection !== "online"}
+              onClick={openCreateMCP}
+            >
+              <Plus size={14} />
+              立即接入
+            </button>
+          </div>
         ) : (
           <ul className="memory-list">
             {servers.map((srv) => {
@@ -716,8 +616,8 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
                             srv.lastTestStatus === "ok"
                               ? "status-success"
                               : srv.lastTestStatus === "empty"
-                              ? "status-neutral"
-                              : "status-running"
+                                ? "status-neutral"
+                                : "status-running"
                           }`}
                         >
                           {mcpStatusLabels[srv.lastTestStatus] || srv.lastTestStatus}
@@ -800,7 +700,10 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
                           {allowedTools.map((tool) => {
                             const checked = currentChecked.includes(tool.name);
                             return (
-                              <label className="extension-tool-option" key={tool.name}>
+                              <label
+                                className={`extension-tool-option${checked ? " is-selected" : ""}`}
+                                key={tool.name}
+                              >
                                 <input
                                   type="checkbox"
                                   checked={checked}
@@ -863,7 +766,12 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
               />
               显示已删除（7天恢复）
             </label>
-            <button className="button button-primary button-compact" type="button" onClick={openCreateSubagent}>
+            <button
+              className="button button-primary button-compact"
+              type="button"
+              disabled={connection !== "online"}
+              onClick={openCreateSubagent}
+            >
               <Plus size={14} />
               新建自定义子代理
             </button>
@@ -900,160 +808,8 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
           ))}
         </ul>
 
-        {subFormOpen ? (
-          <form className="extension-form-card" onSubmit={(event) => void handleSaveSubagent(event)}>
-            <div className="extension-form-header">
-              <strong>{subForm.editingName ? `编辑子代理 · ${subForm.editingName}` : "新建自定义只读子代理"}</strong>
-              <button
-                className="icon-button"
-                type="button"
-                aria-label="关闭子代理表单"
-                onClick={() => setSubFormOpen(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="extension-form-grid">
-              <label className="field">
-                <span>唯一标识（小写字母/数字/_）</span>
-                <input
-                  type="text"
-                  required
-                  disabled={Boolean(subForm.editingName)}
-                  pattern="[a-z0-9_]{2,48}"
-                  placeholder="例如 yogurt_scout"
-                  value={subForm.name}
-                  onChange={(event) => setSubForm((prev) => ({ ...prev, name: event.target.value }))}
-                />
-              </label>
-              <label className="field">
-                <span>显示名称</span>
-                <input
-                  type="text"
-                  required
-                  maxLength={64}
-                  placeholder="例如 酸奶配料比较专员"
-                  value={subForm.displayName}
-                  onChange={(event) => setSubForm((prev) => ({ ...prev, displayName: event.target.value }))}
-                />
-              </label>
-              <label className="field extension-span-2">
-                <span>触发职责说明（10–400 字，供主规划判断何时委托）</span>
-                <input
-                  type="text"
-                  required
-                  minLength={10}
-                  maxLength={400}
-                  placeholder="例如：对比市售酸奶或代餐配料表的只读专家，区分库内资料与网络线索。"
-                  value={subForm.description}
-                  onChange={(event) => setSubForm((prev) => ({ ...prev, description: event.target.value }))}
-                />
-              </label>
-              <label className="field extension-span-2">
-                <span>子代理系统提示词（20–4000 字，保存前需通过安全红线校验）</span>
-                <textarea
-                  rows={3}
-                  required
-                  minLength={20}
-                  maxLength={4000}
-                  placeholder="你是只读配料分析助手，严格避开用户过敏原与忌口，不编造营养数值。"
-                  value={subForm.systemPrompt}
-                  onChange={(event) => setSubForm((prev) => ({ ...prev, systemPrompt: event.target.value }))}
-                />
-              </label>
-              <label className="field">
-                <span>最大执行步数（1–6）</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={6}
-                  value={subForm.maxSteps}
-                  onChange={(event) =>
-                    setSubForm((prev) => ({ ...prev, maxSteps: Number(event.target.value) || 4 }))
-                  }
-                />
-              </label>
-              <div className="field extension-checkbox-field">
-                <span>启用控制</span>
-                <label className="memory-deleted-toggle">
-                  <input
-                    type="checkbox"
-                    checked={subForm.enabled}
-                    onChange={(event) => setSubForm((prev) => ({ ...prev, enabled: event.target.checked }))}
-                  />
-                  启用该自定义子代理
-                </label>
-              </div>
-              <div className="field extension-span-2">
-                <span>绑定只读工具白名单（仅可选站内只读工具、联网研究与已放行的外部只读 MCP）</span>
-                <div className="extension-tool-groups">
-                  {builtinToolsGrouped.map(([groupName, items]) => (
-                    <div className="extension-tool-group" key={groupName}>
-                      <small>{groupName}</small>
-                      <div className="extension-tool-grid">
-                        {items.map((tool) => (
-                          <label className="extension-tool-option" key={tool.name}>
-                            <input
-                              type="checkbox"
-                              checked={subForm.allowedTools.includes(tool.name)}
-                              onChange={(event) => {
-                                const next = event.target.checked
-                                  ? [...subForm.allowedTools, tool.name]
-                                  : subForm.allowedTools.filter((item) => item !== tool.name);
-                                setSubForm((prev) => ({ ...prev, allowedTools: next }));
-                              }}
-                            />
-                            <div>
-                              <strong>{tool.label}</strong>
-                              <small>{tool.name}</small>
-                            </div>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                  {groupedTools?.selectableSubagentTools.externalMcp.length ? (
-                    <div className="extension-tool-group">
-                      <small>外部只读 MCP 工具</small>
-                      <div className="extension-tool-grid">
-                        {groupedTools.selectableSubagentTools.externalMcp.map((tool) => (
-                          <label className="extension-tool-option" key={tool.fullName}>
-                            <input
-                              type="checkbox"
-                              checked={subForm.allowedTools.includes(tool.fullName)}
-                              onChange={(event) => {
-                                const next = event.target.checked
-                                  ? [...subForm.allowedTools, tool.fullName]
-                                  : subForm.allowedTools.filter((item) => item !== tool.fullName);
-                                setSubForm((prev) => ({ ...prev, allowedTools: next }));
-                              }}
-                            />
-                            <div>
-                              <strong>{tool.serverDisplayName} · {tool.name}</strong>
-                              <small>{tool.fullName}</small>
-                            </div>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-            <div className="modal-actions">
-              <button className="button button-secondary" type="button" onClick={() => setSubFormOpen(false)}>
-                取消
-              </button>
-              <button className="button button-primary" type="submit" disabled={subBusy}>
-                {subBusy ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}
-                保存子代理
-              </button>
-            </div>
-          </form>
-        ) : null}
-
         {customSubagents.length ? (
-          <ul className="memory-list">
+          <ul className="memory-list extension-custom-subagent-list">
             {customSubagents.map((agent) => {
               const isDeleted = Boolean(agent.deletedAt);
               const busy = subItemBusyName === agent.name;
@@ -1132,9 +888,549 @@ export function ExtensionsPanel({ connection }: { connection: ConnectionState })
             })}
           </ul>
         ) : (
-          <p className="muted">尚未创建自定义子代理；需要特定研究流程时可点击右上角新建。</p>
+          <div className="extension-empty-card">
+            <Bot size={22} aria-hidden="true" />
+            <div>
+              <strong>尚未创建自定义专家子代理</strong>
+              <p>可针对配料对比、外食点餐等高频场景定义专属只读助手。</p>
+            </div>
+            <button
+              className="button button-secondary button-compact"
+              type="button"
+              disabled={connection !== "online"}
+              onClick={openCreateSubagent}
+            >
+              <Plus size={14} />
+              创建一个
+            </button>
+          </div>
         )}
       </section>
+
+      {mcpFormOpen ? (
+        <Drawer
+          title={mcpForm.id ? "编辑自定义只读 MCP" : "新增自定义只读 MCP"}
+          subtitle="仅支持远程 Streamable HTTP 协议；系统将自动执行 SSRF 防护与只读工具白名单校验。"
+          icon={<Plug size={18} />}
+          size="md"
+          busy={mcpBusy}
+          closeLabel="关闭 MCP 表单"
+          className="extension-drawer"
+          onClose={() => setMcpFormOpen(false)}
+          onSubmit={(event) => void handleSaveMCP(event)}
+          footerMeta={
+            <span>
+              只读门禁 · 超时 {mcpForm.timeoutSeconds}s ·{" "}
+              {mcpForm.useAuth && !mcpForm.clearAuth ? "携带鉴权 Header" : "无鉴权 Header"}
+            </span>
+          }
+          footerActions={
+            <>
+              <button
+                className="button button-ghost"
+                type="button"
+                disabled={mcpBusy}
+                onClick={() => setMcpFormOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                className="button button-secondary"
+                type="button"
+                disabled={mcpBusy}
+                onClick={() => void handleTestDraftMCP()}
+              >
+                {mcpBusy ? <LoaderCircle size={15} className="spin" /> : <Wrench size={15} />}
+                测试连接并发现工具
+              </button>
+              <button className="button button-primary" type="submit" disabled={mcpBusy}>
+                {mcpBusy ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}
+                保存 MCP
+              </button>
+            </>
+          }
+        >
+          {mcpFormError ? <ErrorNotice message={mcpFormError} /> : null}
+
+          <FormCard
+            step={1}
+            title="基础信息与服务地址"
+            description="配置 MCP 服务唯一标识、展示名称及远程 Streamable HTTP 接入端点。"
+          >
+            <div className="ui-form-grid">
+              <label className="field">
+                <span>服务标识（英文/数字/_/-）</span>
+                <input
+                  type="text"
+                  required
+                  disabled={Boolean(mcpForm.id)}
+                  pattern="[A-Za-z0-9_-]{2,64}"
+                  placeholder="例如 amap"
+                  value={mcpForm.name}
+                  onChange={(event) => setMcpForm((prev) => ({ ...prev, name: event.target.value }))}
+                />
+              </label>
+              <label className="field">
+                <span>显示名称</span>
+                <input
+                  type="text"
+                  required
+                  maxLength={80}
+                  placeholder="例如 高德生活天气"
+                  value={mcpForm.displayName}
+                  onChange={(event) => setMcpForm((prev) => ({ ...prev, displayName: event.target.value }))}
+                />
+              </label>
+              <label className="field ui-form-span-2">
+                <span>Streamable HTTP Endpoint</span>
+                <input
+                  type="url"
+                  required
+                  maxLength={512}
+                  placeholder="https://mcp.example.com/mcp"
+                  value={mcpForm.endpoint}
+                  onChange={(event) => setMcpForm((prev) => ({ ...prev, endpoint: event.target.value }))}
+                />
+              </label>
+            </div>
+            <Switch
+              id="mcp-enabled-switch"
+              checked={mcpForm.enabled}
+              onChange={(checked) => setMcpForm((prev) => ({ ...prev, enabled: checked }))}
+              label="启用该服务器"
+              description="停用后，已勾选工具在对话与子代理中将暂时不可选。"
+            />
+          </FormCard>
+
+          <FormCard
+            step={2}
+            title="鉴权与超时设置"
+            description="鉴权密钥在服务端按 AES-256-GCM 加密存储，保存后不会明文回传。"
+          >
+            <div className="ui-form-grid">
+              <label className="field">
+                <span>请求超时（1–20 秒）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  step={0.5}
+                  value={mcpForm.timeoutSeconds}
+                  onChange={(event) =>
+                    setMcpForm((prev) => ({ ...prev, timeoutSeconds: Number(event.target.value) || 8 }))
+                  }
+                />
+              </label>
+              <div className="field">
+                <span>常用超时预设</span>
+                <div className="ui-segmented" role="group" aria-label="超时预设">
+                  {mcpTimeoutPresets.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      className={`ui-segmented-btn${mcpForm.timeoutSeconds === sec ? " is-active" : ""}`}
+                      onClick={() => setMcpForm((prev) => ({ ...prev, timeoutSeconds: sec }))}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <Switch
+              id="mcp-auth-switch"
+              checked={mcpForm.useAuth}
+              onChange={(checked) =>
+                setMcpForm((prev) => ({
+                  ...prev,
+                  useAuth: checked,
+                  clearAuth: !checked && prev.hasExistingSecret,
+                }))
+              }
+              label="携带鉴权 Header"
+              description="若远程 MCP 服务要求 Bearer Token 或 API Key，请开启并填写请求头。"
+            />
+
+            {mcpForm.useAuth ? (
+              <div className="ui-form-grid">
+                <label className="field">
+                  <span>Header 名称</span>
+                  <input
+                    type="text"
+                    required={!mcpForm.clearAuth}
+                    placeholder="Authorization 或 X-API-Key"
+                    value={mcpForm.authHeaderName}
+                    onChange={(event) =>
+                      setMcpForm((prev) => ({ ...prev, authHeaderName: event.target.value }))
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>
+                    Token{mcpForm.id && mcpForm.hasExistingSecret ? "（留空保留原加密密钥）" : ""}
+                  </span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    required={!mcpForm.id && !mcpForm.clearAuth}
+                    placeholder={mcpForm.hasExistingSecret ? "已存储掩码密钥，输入新值可覆盖" : "Bearer ..."}
+                    value={mcpForm.authToken}
+                    onChange={(event) =>
+                      setMcpForm((prev) => ({ ...prev, authToken: event.target.value }))
+                    }
+                  />
+                </label>
+                {mcpForm.id && mcpForm.hasExistingSecret ? (
+                  <label className="memory-deleted-toggle ui-form-span-2">
+                    <input
+                      type="checkbox"
+                      checked={mcpForm.clearAuth}
+                      onChange={(event) =>
+                        setMcpForm((prev) => ({ ...prev, clearAuth: event.target.checked }))
+                      }
+                    />
+                    清除已有鉴权凭据
+                  </label>
+                ) : null}
+              </div>
+            ) : null}
+          </FormCard>
+
+          <FormCard
+            step={3}
+            title="连接预检与只读工具发现"
+            description="保存前可先测试连通性，查看哪些工具通过两层只读门禁、哪些被自动拦截。"
+            action={
+              <button
+                className="button button-secondary button-compact"
+                type="button"
+                disabled={mcpBusy}
+                onClick={() => void handleTestDraftMCP()}
+              >
+                {mcpBusy ? <LoaderCircle size={13} className="spin" /> : <Wrench size={13} />}
+                立即预检
+              </button>
+            }
+          >
+            {draftTestResult ? (
+              <div className="extension-test-preview" role="status">
+                <div className="extension-test-head">
+                  <span
+                    className={`status-badge ${
+                      draftTestResult.status === "ok"
+                        ? "status-success"
+                        : draftTestResult.status === "empty"
+                          ? "status-neutral"
+                          : "status-running"
+                    }`}
+                  >
+                    预检结果：{mcpStatusLabels[draftTestResult.status] || draftTestResult.status}
+                  </span>
+                  <small className="muted">
+                    放行 {draftTestResult.allowedCount} 项 · 拦截 {draftTestResult.blockedCount} 项
+                  </small>
+                </div>
+                <p>{draftTestResult.message}</p>
+                {draftTestResult.discoveredTools.length ? (
+                  <div className="tag-row">
+                    {draftTestResult.discoveredTools.map((tool) => (
+                      <span
+                        key={tool.name}
+                        className={tool.readOnlyAllowed ? "tag-allowed" : "tag-blocked"}
+                      >
+                        {tool.name}
+                        {tool.readOnlyAllowed ? " · 只读通过" : " · 已拦截"}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <p className="muted extension-preview-hint">
+                填写上方的 Streamable HTTP Endpoint 后，点击下方「测试连接并发现工具」即可在这里预览发现的工具清单。
+              </p>
+            )}
+          </FormCard>
+        </Drawer>
+      ) : null}
+
+      {subFormOpen ? (
+        <Drawer
+          title={subForm.editingName ? `编辑子代理 · ${subForm.editingName}` : "新建自定义只读子代理"}
+          subtitle="主规划模型按需委托只读任务；执行过程隔离在子代理内，严禁写库或嵌套调用。"
+          icon={<Bot size={18} />}
+          size="lg"
+          busy={subBusy}
+          closeLabel="关闭子代理表单"
+          className="extension-drawer"
+          onClose={() => setSubFormOpen(false)}
+          onSubmit={(event) => void handleSaveSubagent(event)}
+          footerMeta={
+            <span>
+              已绑定 {subForm.allowedTools.length} 个只读工具 · 最多 {subForm.maxSteps} 步
+            </span>
+          }
+          footerActions={
+            <>
+              <button
+                className="button button-ghost"
+                type="button"
+                disabled={subBusy}
+                onClick={() => setSubFormOpen(false)}
+              >
+                取消
+              </button>
+              <button className="button button-primary" type="submit" disabled={subBusy}>
+                {subBusy ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}
+                保存子代理
+              </button>
+            </>
+          }
+        >
+          {subFormError ? <ErrorNotice message={subFormError} /> : null}
+
+          <FormCard
+            step={1}
+            title="角色与触发职责"
+            description="主规划会根据名称和触发职责描述判断什么时候将该专家子代理纳入执行。"
+            action={
+              !subForm.editingName ? (
+                <div className="extension-template-chips">
+                  {subagentTemplates.map((tpl) => (
+                    <button
+                      key={tpl.name}
+                      type="button"
+                      className="button button-ghost button-compact"
+                      onClick={() =>
+                        setSubForm((prev) => ({
+                          ...prev,
+                          name: prev.name || tpl.name,
+                          displayName: tpl.displayName,
+                          description: tpl.description,
+                          systemPrompt: tpl.systemPrompt,
+                        }))
+                      }
+                    >
+                      <Sparkles size={13} />
+                      {tpl.label}
+                    </button>
+                  ))}
+                </div>
+              ) : undefined
+            }
+          >
+            <div className="ui-form-grid">
+              <label className="field">
+                <span>唯一标识（小写字母/数字/_）</span>
+                <input
+                  type="text"
+                  required
+                  disabled={Boolean(subForm.editingName)}
+                  pattern="[a-z0-9_]{2,48}"
+                  placeholder="例如 yogurt_scout"
+                  value={subForm.name}
+                  onChange={(event) => setSubForm((prev) => ({ ...prev, name: event.target.value }))}
+                />
+              </label>
+              <label className="field">
+                <span>显示名称</span>
+                <input
+                  type="text"
+                  required
+                  maxLength={64}
+                  placeholder="例如 酸奶配料比较专员"
+                  value={subForm.displayName}
+                  onChange={(event) => setSubForm((prev) => ({ ...prev, displayName: event.target.value }))}
+                />
+              </label>
+              <div className="field ui-form-span-2">
+                <div className="ui-field-head">
+                  <label htmlFor="subagent-description-input">
+                    触发职责说明（10–400 字，供主规划判断何时委托）
+                  </label>
+                  <small className="ui-char-count" aria-hidden="true">
+                    {subForm.description.length} / 400
+                  </small>
+                </div>
+                <input
+                  id="subagent-description-input"
+                  type="text"
+                  required
+                  minLength={10}
+                  maxLength={400}
+                  placeholder="例如：对比市售酸奶或代餐配料表的只读专家，区分库内资料与网络线索。"
+                  value={subForm.description}
+                  onChange={(event) => setSubForm((prev) => ({ ...prev, description: event.target.value }))}
+                />
+              </div>
+              <label className="field">
+                <span>最大执行步数（1–6）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  value={subForm.maxSteps}
+                  onChange={(event) =>
+                    setSubForm((prev) => ({ ...prev, maxSteps: Number(event.target.value) || 4 }))
+                  }
+                />
+              </label>
+              <div className="field">
+                <span>步数快选</span>
+                <div className="ui-segmented" role="group" aria-label="最大执行步数快选">
+                  {[1, 2, 3, 4, 5, 6].map((step) => (
+                    <button
+                      key={step}
+                      type="button"
+                      className={`ui-segmented-btn${subForm.maxSteps === step ? " is-active" : ""}`}
+                      onClick={() => setSubForm((prev) => ({ ...prev, maxSteps: step }))}
+                    >
+                      {step} 步
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <Switch
+              id="subagent-enabled-switch"
+              checked={subForm.enabled}
+              onChange={(checked) => setSubForm((prev) => ({ ...prev, enabled: checked }))}
+              label="启用该自定义子代理"
+              description="开启后可在对话页「扩展与子代理」胶囊里按轮次授权启用。"
+            />
+          </FormCard>
+
+          <FormCard
+            step={2}
+            title="系统提示词"
+            description="定义子代理的分析口径与安全规范；保存时会自动校验是否越权要求医疗处方或写操作。"
+          >
+            <div className="field">
+              <div className="ui-field-head">
+                <label htmlFor="subagent-prompt-input">
+                  子代理系统提示词（20–4000 字，保存前需通过安全红线校验）
+                </label>
+                <small className="ui-char-count" aria-hidden="true">
+                  {subForm.systemPrompt.length} / 4000
+                </small>
+              </div>
+              <textarea
+                id="subagent-prompt-input"
+                rows={5}
+                required
+                minLength={20}
+                maxLength={4000}
+                placeholder="你是只读配料分析助手，严格避开用户过敏原与忌口，不编造营养数值。"
+                value={subForm.systemPrompt}
+                onChange={(event) => setSubForm((prev) => ({ ...prev, systemPrompt: event.target.value }))}
+              />
+            </div>
+          </FormCard>
+
+          <FormCard
+            step={3}
+            title="绑定只读工具白名单"
+            description="仅可选站内只读工具、联网研究与已放行的外部只读 MCP。"
+            action={
+              <div className="memory-card-actions">
+                <span className="status-badge status-success">
+                  已选 {subForm.allowedTools.length} 项
+                </span>
+                {subForm.allowedTools.length > 0 ? (
+                  <button
+                    type="button"
+                    className="button button-ghost button-compact"
+                    onClick={() => setSubForm((prev) => ({ ...prev, allowedTools: [] }))}
+                  >
+                    清空
+                  </button>
+                ) : null}
+              </div>
+            }
+          >
+            <div className="extension-tool-filter">
+              <Search size={14} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="筛选可绑定工具"
+                placeholder="按工具名或分组筛选…"
+                value={subToolQuery}
+                onChange={(event) => setSubToolQuery(event.target.value)}
+              />
+            </div>
+
+            <div className="extension-tool-groups">
+              {builtinToolsGrouped.map(([groupName, items]) => (
+                <div className="extension-tool-group" key={groupName}>
+                  <small>{groupName}</small>
+                  <div className="extension-tool-grid">
+                    {items.map((tool) => {
+                      const checked = subForm.allowedTools.includes(tool.name);
+                      return (
+                        <label
+                          className={`extension-tool-option${checked ? " is-selected" : ""}`}
+                          key={tool.name}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(event) => {
+                              const next = event.target.checked
+                                ? Array.from(new Set([...subForm.allowedTools, tool.name]))
+                                : subForm.allowedTools.filter((item) => item !== tool.name);
+                              setSubForm((prev) => ({ ...prev, allowedTools: next }));
+                            }}
+                          />
+                          <div>
+                            <strong>{tool.label}</strong>
+                            <small>{tool.name}</small>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+              {filteredExternalMcpTools.length ? (
+                <div className="extension-tool-group">
+                  <small>外部只读 MCP 工具</small>
+                  <div className="extension-tool-grid">
+                    {filteredExternalMcpTools.map((tool) => {
+                      const checked = subForm.allowedTools.includes(tool.fullName);
+                      return (
+                        <label
+                          className={`extension-tool-option${checked ? " is-selected" : ""}`}
+                          key={tool.fullName}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(event) => {
+                              const next = event.target.checked
+                                ? Array.from(new Set([...subForm.allowedTools, tool.fullName]))
+                                : subForm.allowedTools.filter((item) => item !== tool.fullName);
+                              setSubForm((prev) => ({ ...prev, allowedTools: next }));
+                            }}
+                          />
+                          <div>
+                            <strong>{tool.serverDisplayName} · {tool.name}</strong>
+                            <small>{tool.fullName}</small>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+              {!builtinToolsGrouped.length && !filteredExternalMcpTools.length ? (
+                <p className="muted">没有匹配的只读工具，请更换筛选关键词。</p>
+              ) : null}
+            </div>
+          </FormCard>
+        </Drawer>
+      ) : null}
     </div>
   );
 }

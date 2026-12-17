@@ -260,7 +260,7 @@ export function PersonalRecipeDetail({
 
   return (
     <article className="diet-recipe-detail" aria-label={recipe.name}>
-      <div className="diet-section-heading">
+      <div className="diet-recipe-detail-topbar">
         <button type="button" className="button button-secondary" onClick={onBack}>
           <ArrowLeft size={16} />
           返回列表
@@ -307,7 +307,7 @@ export function PersonalRecipeDetail({
               </button>
               <button
                 type="button"
-                className="button button-secondary"
+                className="button button-danger"
                 disabled={!online || busy}
                 onClick={() => void lifecycle("delete")}
               >
@@ -321,19 +321,25 @@ export function PersonalRecipeDetail({
 
       {error && <ErrorNotice message={error} />}
 
-      <header className="diet-recipe-detail-header">
-        <div>
-          <h2>
-            {recipe.name} <small className="muted">v{recipe.version}</small>
-          </h2>
-          <p className="muted">
-            {mealRoles[recipe.meal_role]} · {recipe.meal_types.map((m) => meals[m]).join(" / ")}
-            {recipe.prep_minutes !== null ? ` · 约 ${recipe.prep_minutes} 分钟` : ""}
-            {recipe.yield_servings ? ` · 整批 ${recipe.yield_servings} 份` : ""}
-            {recipe.serving_label ? `（${recipe.serving_label}）` : ""}
-            {recipe.yield_cooked_grams ? ` · 参考成菜熟重 ${recipe.yield_cooked_grams} g` : ""}
-          </p>
-          {recipe.description && <p>{recipe.description}</p>}
+      <header className="diet-recipe-hero">
+        <div className="diet-recipe-hero-copy">
+          <div className="diet-recipe-hero-title">
+            <h2>{recipe.name}</h2>
+            <span className="diet-recipe-version">v{recipe.version}</span>
+          </div>
+          <div className="diet-recipe-hero-meta">
+            <span>{mealRoles[recipe.meal_role]}</span>
+            <span>{recipe.meal_types.map((m) => meals[m]).join(" / ")}</span>
+            {recipe.prep_minutes !== null && <span>约 {recipe.prep_minutes} 分钟</span>}
+            {recipe.yield_servings && (
+              <span>
+                整批 {recipe.yield_servings} 份
+                {recipe.serving_label ? `（${recipe.serving_label}）` : ""}
+              </span>
+            )}
+            {recipe.yield_cooked_grams && <span>参考成菜熟重 {recipe.yield_cooked_grams} g</span>}
+          </div>
+          {recipe.description && <p className="diet-recipe-description">{recipe.description}</p>}
           <div className="diet-recipe-badges">
             <span className="diet-recipe-badge">
               {recipe.nutrition_mode === "ingredient_calculated" ? "原料汇总估算" : "本人手填整批"}
@@ -347,9 +353,12 @@ export function PersonalRecipeDetail({
             {recipe.deleted_at && <span className="diet-recipe-badge is-danger">已删除</span>}
           </div>
         </div>
+        {recipe.media_ids.length > 0 && (
+          <div className="diet-recipe-hero-media">
+            <PrivateImages ids={recipe.media_ids} />
+          </div>
+        )}
       </header>
-
-      {recipe.media_ids.length > 0 && <PrivateImages ids={recipe.media_ids} />}
 
       {compliance.stale_ingredients.length > 0 && (
         <div className="diet-warning diet-recipe-stale" role="status">
@@ -387,139 +396,169 @@ export function PersonalRecipeDetail({
         </p>
       ))}
 
-      <section className="diet-recipe-section">
-        <div className="diet-section-heading">
-          <h3>原料清单（烹饪换算）</h3>
-          <div className="diet-segment diet-recipe-multiplier" aria-label="烹饪批量倍率">
-            {([0.5, 1, 2] as const).map((factor) => (
-              <button
-                key={factor}
-                type="button"
-                aria-pressed={multiplier === factor}
-                onClick={() => setMultiplier(factor)}
-              >
-                {factor}x
-              </button>
-            ))}
-          </div>
-        </div>
-        <p className="muted">
-          当前按 {multiplier}x 展示（仅作本次做饭参考换算，不修改已保存食谱）。
-        </p>
-        <ul className="diet-recipe-ingredient-list">
-          {recipe.ingredients.map((item) => (
-            <li key={item.client_item_key}>
-              <div>
-                <strong>
-                  {item.name_snapshot}
-                  {item.optional ? "（可选）" : ""}
-                  {!item.consumed ? "（不计入食用）" : ""}
-                </strong>
-                <small className="muted">
-                  原文：{item.quantity_text} · 换算：{scaledQuantityLabel(item.quantity, multiplier)} ·{" "}
-                  {foodKindLabel[item.food_ref.kind]}
-                  {!item.consumed && item.exclusion_reason ? ` · 原因：${item.exclusion_reason}` : ""}
-                </small>
+      <div className="diet-recipe-body">
+        <div className="diet-recipe-side">
+          <section className="diet-recipe-section diet-recipe-card-panel">
+            <div className="diet-section-heading">
+              <h3>原料清单（烹饪换算）</h3>
+              <div className="diet-segment diet-recipe-multiplier" aria-label="烹饪批量倍率">
+                {([0.5, 1, 2] as const).map((factor) => (
+                  <button
+                    key={factor}
+                    type="button"
+                    aria-pressed={multiplier === factor}
+                    onClick={() => setMultiplier(factor)}
+                  >
+                    {factor}x
+                  </button>
+                ))}
               </div>
-              <span>
-                {rangeText(
-                  scaledRange(item.nutrition_snapshot.calories_kcal.value, multiplier),
-                  "calories_kcal",
-                )}
-              </span>
-            </li>
-          ))}
-        </ul>
-      </section>
-
-      <section className="diet-recipe-section">
-        <h3>制作步骤</h3>
-        <ol className="diet-recipe-steps">
-          {recipe.steps.map((step) => (
-            <li key={step.position}>
-              <p>{step.instruction}</p>
-              {(step.duration_minutes !== null || step.note) && (
-                <small className="muted">
-                  {step.duration_minutes !== null ? `约 ${step.duration_minutes} 分钟` : ""}
-                  {step.duration_minutes !== null && step.note ? " · " : ""}
-                  {step.note || ""}
-                </small>
-              )}
-            </li>
-          ))}
-        </ol>
-      </section>
-
-      <section className="diet-recipe-section">
-        <h3>营养估算与依据</h3>
-        <dl className="diet-target-details">
-          {nutrientKeys.map((key) => {
-            const batchVal = scaledRange(recipe.evidence.nutrients[key].value, multiplier);
-            const perServingVal =
-              perServingFactor !== null
-                ? scaledRange(recipe.evidence.nutrients[key].value, perServingFactor)
-                : null;
-            return (
-              <div key={key}>
-                <dt>{nutrients[key].name}</dt>
-                <dd>
-                  整批（{multiplier}x）：{rangeText(batchVal, key)}
-                  {perServingFactor !== null && (
-                    <small className="muted"> · 单份（1x）：{rangeText(perServingVal, key)}</small>
-                  )}
-                  {recipe.evidence.nutrients[key].value === null && (
+            </div>
+            <p className="muted">
+              当前按 {multiplier}x 展示（仅作本次做饭参考换算，不修改已保存食谱）。
+            </p>
+            <ul className="diet-recipe-ingredient-list">
+              {recipe.ingredients.map((item) => (
+                <li key={item.client_item_key}>
+                  <div>
+                    <strong>
+                      {item.name_snapshot}
+                      {item.optional ? "（可选）" : ""}
+                      {!item.consumed ? "（不计入食用）" : ""}
+                    </strong>
                     <small className="muted">
-                      {" "}
-                      · 已核算 {compliance.known_ingredient_counts[key]}/
-                      {compliance.total_consumed_ingredients} 项小计{" "}
-                      {rangeText(
-                        scaledRange(compliance.known_subtotals[key], multiplier),
-                        key,
-                      )}
+                      原文：{item.quantity_text} · 换算：{scaledQuantityLabel(item.quantity, multiplier)} ·{" "}
+                      {foodKindLabel[item.food_ref.kind]}
+                      {!item.consumed && item.exclusion_reason ? ` · 原因：${item.exclusion_reason}` : ""}
                     </small>
-                  )}
-                </dd>
-              </div>
-            );
-          })}
-        </dl>
-        <p className="muted">{recipe.evidence.calculation_note}</p>
-      </section>
+                  </div>
+                  <span className="diet-recipe-ingredient-kcal">
+                    {rangeText(
+                      scaledRange(item.nutrition_snapshot.calories_kcal.value, multiplier),
+                      "calories_kcal",
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
 
-      <section className="diet-recipe-section">
-        <h3>过敏原与来源</h3>
-        {recipe.allergens.length > 0 ? (
-          <ul>
-            {recipe.allergens.map((fact) => (
-              <li key={fact.name}>
-                {fact.name}：
-                {({ known_present: "含有", known_absent: "明确不含", unknown: "未知" })[fact.state] ||
-                  "未知"}
-                {fact.explanation ? ` · ${fact.explanation}` : ""}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="muted">未显式登记食谱级过敏原结论；不涵括制作过程交叉接触。</p>
-        )}
-        <p className="muted">
-          来源：
-          {
-            ({
-              original: "本人原创",
-              adapted_catalog: "改编自公共菜谱",
-              personal_note: "个人笔记整理",
-            })[recipe.provenance.origin]
-          }
-          {recipe.provenance.source_note ? ` · ${recipe.provenance.source_note}` : ""}
-          {recipe.provenance.license ? ` · 授权：${recipe.provenance.license}` : ""}
-        </p>
-        {isSafeHttpUrl(recipe.provenance.source_uri) && (
-          <a href={recipe.provenance.source_uri} target="_blank" rel="noreferrer">
-            查看原公共菜谱出处 <ExternalLink size={14} />
-          </a>
-        )}
-      </section>
+          <section className="diet-recipe-section diet-recipe-card-panel">
+            <h3>营养估算与依据</h3>
+            <dl className="diet-recipe-nutrition-grid">
+              {nutrientKeys.map((key) => {
+                const batchVal = scaledRange(recipe.evidence.nutrients[key].value, multiplier);
+                const perServingVal =
+                  perServingFactor !== null
+                    ? scaledRange(recipe.evidence.nutrients[key].value, perServingFactor)
+                    : null;
+                return (
+                  <div className={`diet-nutrient nutrient-${key} diet-recipe-nutrition-cell`} key={key}>
+                    <dt>
+                      <span>
+                        <i aria-hidden="true" />
+                        {nutrients[key].name}
+                      </span>
+                    </dt>
+                    <dd>
+                      <strong>
+                        整批（{multiplier}x）：{rangeText(batchVal, key)}
+                      </strong>
+                      {perServingFactor !== null && (
+                        <small className="muted">单份（1x）：{rangeText(perServingVal, key)}</small>
+                      )}
+                      {recipe.evidence.nutrients[key].value === null && (
+                        <small className="muted">
+                          已核算 {compliance.known_ingredient_counts[key]}/
+                          {compliance.total_consumed_ingredients} 项小计{" "}
+                          {rangeText(
+                            scaledRange(compliance.known_subtotals[key], multiplier),
+                            key,
+                          )}
+                        </small>
+                      )}
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+            <p className="muted diet-recipe-calc-note">{recipe.evidence.calculation_note}</p>
+          </section>
+        </div>
+
+        <div className="diet-recipe-main">
+          <section className="diet-recipe-section diet-recipe-card-panel">
+            <h3>制作步骤</h3>
+            <ol className="diet-recipe-steps">
+              {recipe.steps.map((step, index) => (
+                <li key={step.position}>
+                  <span className="diet-recipe-step-num" aria-hidden="true">
+                    {index + 1}
+                  </span>
+                  <div className="diet-recipe-step-body">
+                    <p>{step.instruction}</p>
+                    {(step.duration_minutes !== null || step.note) && (
+                      <small className="muted">
+                        {step.duration_minutes !== null ? `约 ${step.duration_minutes} 分钟` : ""}
+                        {step.duration_minutes !== null && step.note ? " · " : ""}
+                        {step.note || ""}
+                      </small>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
+
+          <section className="diet-recipe-section diet-recipe-card-panel">
+            <h3>过敏原与来源</h3>
+            {recipe.allergens.length > 0 ? (
+              <ul className="diet-recipe-allergen-list">
+                {recipe.allergens.map((fact) => (
+                  <li key={fact.name}>
+                    <span
+                      className={`diet-recipe-badge${
+                        fact.state === "known_present"
+                          ? " is-warning"
+                          : fact.state === "unknown"
+                            ? ""
+                            : ""
+                      }`}
+                    >
+                      {fact.name}：
+                      {({ known_present: "含有", known_absent: "明确不含", unknown: "未知" })[
+                        fact.state
+                      ] || "未知"}
+                    </span>
+                    {fact.explanation && <small className="muted">{fact.explanation}</small>}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">未显式登记食谱级过敏原结论；不涵括制作过程交叉接触。</p>
+            )}
+            <div className="diet-recipe-provenance">
+              <p className="muted">
+                来源：
+                {
+                  ({
+                    original: "本人原创",
+                    adapted_catalog: "改编自公共菜谱",
+                    personal_note: "个人笔记整理",
+                  })[recipe.provenance.origin]
+                }
+                {recipe.provenance.source_note ? ` · ${recipe.provenance.source_note}` : ""}
+                {recipe.provenance.license ? ` · 授权：${recipe.provenance.license}` : ""}
+              </p>
+              {isSafeHttpUrl(recipe.provenance.source_uri) && (
+                <a href={recipe.provenance.source_uri} target="_blank" rel="noreferrer">
+                  查看原公共菜谱出处 <ExternalLink size={14} />
+                </a>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
     </article>
   );
 }

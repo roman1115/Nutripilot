@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Calculator,
   Eye,
   ImagePlus,
@@ -9,9 +10,9 @@ import {
   Plus,
   Search,
   Trash2,
-  X,
 } from "lucide-react";
 import { ErrorNotice } from "../../components/Common";
+import { Drawer, FormCard } from "../../components/ui";
 import { PrivateImages } from "./PrivateImages";
 import {
   calculatePersonalRecipePreview,
@@ -165,7 +166,6 @@ export function PersonalRecipeEditor({
   onClose: () => void;
   onPreview: (preview: Preview) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const submitKey = useRef(crypto.randomUUID());
 
   const [name, setName] = useState(recipe?.name || initialInput?.name || "");
@@ -240,12 +240,6 @@ export function PersonalRecipeEditor({
   const [uploadBusy, setUploadBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
 
   const invalidate = () => {
     submitKey.current = crypto.randomUUID();
@@ -490,38 +484,36 @@ export function PersonalRecipeEditor({
   };
 
   return (
-    <dialog
-      ref={dialog}
-      className="diet-dialog diet-recipe-editor"
-      aria-labelledby="personal-recipe-editor-title"
-      onCancel={(event) => {
-        if (busy) event.preventDefault();
-        else onClose();
+    <Drawer
+      title={recipe ? `编辑私人食谱 · ${recipe.name}` : initialInput ? "改编并保存为私人食谱" : "新建私人食谱"}
+      subtitle="结构化记录原料、步骤与来源授权；支持先试算营养与合规再提交预览。"
+      icon={<BookOpen size={18} />}
+      size="lg"
+      busy={busy}
+      closeLabel="关闭食谱编辑"
+      className="diet-recipe-editor"
+      onClose={onClose}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
       }}
+      footerMeta={<span>{ingredients.length} 项原料 · {steps.length} 个步骤</span>}
+      footerActions={
+        <>
+          <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>
+            取消
+          </button>
+          <button type="submit" className="button button-primary" disabled={busy || uploadBusy}>
+            {busy ? <LoaderCircle size={16} className="spin" /> : <Eye size={16} />}
+            查看食谱预览
+          </button>
+        </>
+      }
     >
-      <div className="diet-dialog-heading">
-        <h2 id="personal-recipe-editor-title">
-          {recipe ? `编辑私人食谱 · ${recipe.name}` : initialInput ? "改编并保存为私人食谱" : "新建私人食谱"}
-        </h2>
-        <button
-          type="button"
-          className="icon-button"
-          title="关闭食谱编辑"
-          aria-label="关闭食谱编辑"
-          disabled={busy}
-          onClick={onClose}
-        >
-          <X size={18} />
-        </button>
-      </div>
       {staleNotice && <p className="diet-warning">{staleNotice}</p>}
       {error && <ErrorNotice message={error} />}
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
+
+      <FormCard step={1} title="基础信息与餐次定位" description="设置食谱名称、别名、产出份数及适用餐次。">
         <div className="diet-form-grid">
           <label className="field">
             <span>食谱名称</span>
@@ -672,22 +664,27 @@ export function PersonalRecipeEditor({
             />
           </label>
         </div>
+      </FormCard>
 
-        <div className="diet-section-heading">
-          <h3>结构化原料（{ingredients.length}/50）</h3>
+      <FormCard
+        step={2}
+        title={`结构化原料（${ingredients.length}/50）`}
+        description="搜索并绑定目录食材或个人食物以核算营养；也可保留未匹配原料。"
+        action={
           <button
             type="button"
-            className="button button-secondary"
+            className="button button-secondary button-compact"
             disabled={ingredients.length >= 50}
             onClick={() => {
               setIngredients((current) => [...current, emptyIngredient()]);
               invalidate();
             }}
           >
-            <Plus size={16} />
+            <Plus size={15} />
             添加原料
           </button>
-        </div>
+        }
+      >
         {ingredients.map((item, index) => (
           <fieldset className="diet-item-fields" key={item.client_item_key}>
             <legend>原料 {index + 1}</legend>
@@ -1007,22 +1004,27 @@ export function PersonalRecipeEditor({
             )}
           </fieldset>
         ))}
+      </FormCard>
 
-        <div className="diet-section-heading">
-          <h3>制作步骤（{steps.length}/50）</h3>
+      <FormCard
+        step={3}
+        title={`制作步骤（${steps.length}/50）`}
+        description="按实际下厨顺序记录每一步的操作、耗时和要点。"
+        action={
           <button
             type="button"
-            className="button button-secondary"
+            className="button button-secondary button-compact"
             disabled={steps.length >= 50}
             onClick={() => {
               setSteps((current) => [...current, emptyStep()]);
               invalidate();
             }}
           >
-            <Plus size={16} />
+            <Plus size={15} />
             添加步骤
           </button>
-        </div>
+        }
+      >
         {steps.map((step, index) => (
           <fieldset className="diet-item-fields" key={step.key}>
             <legend>步骤 {index + 1}</legend>
@@ -1092,19 +1094,24 @@ export function PersonalRecipeEditor({
             </div>
           </fieldset>
         ))}
+      </FormCard>
 
-        <div className="diet-section-heading">
-          <h3>营养核算模式与试算</h3>
+      <FormCard
+        step={4}
+        title="营养核算、过敏原与来源"
+        description="支持按原料试算整批营养与自动推荐合规性，也可上传成品图和注明来源。"
+        action={
           <button
             type="button"
-            className="button button-secondary"
+            className="button button-secondary button-compact"
             disabled={calcBusy || busy}
             onClick={() => void runCalculate()}
           >
-            {calcBusy ? <LoaderCircle size={16} className="spin" /> : <Calculator size={16} />}
+            {calcBusy ? <LoaderCircle size={15} className="spin" /> : <Calculator size={15} />}
             试算营养与合规
           </button>
-        </div>
+        }
+      >
         <div className="diet-segment" aria-label="营养核算模式">
           <button
             type="button"
@@ -1413,17 +1420,7 @@ export function PersonalRecipeEditor({
             />
           </label>
         </fieldset>
-
-        <div className="modal-actions">
-          <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>
-            取消
-          </button>
-          <button type="submit" className="button button-primary" disabled={busy || uploadBusy}>
-            {busy ? <LoaderCircle size={16} className="spin" /> : <Eye size={16} />}
-            查看食谱预览
-          </button>
-        </div>
-      </form>
-    </dialog>
+      </FormCard>
+    </Drawer>
   );
 }

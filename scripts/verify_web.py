@@ -13,10 +13,31 @@ from playwright.sync_api import Page, Request, Route, expect, sync_playwright
 
 
 def navigate_view(page: Page, label: str) -> None:
-    page.get_by_role("button", name="功能导航", exact=True).click()
-    page.get_by_role("navigation", name="主导航", exact=True).get_by_role(
-        "button", name=label, exact=True,
-    ).click()
+    if label == "设置":
+        page.get_by_role("button", name="设置", exact=True).click()
+        return
+    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+    if top_nav.is_visible():
+        top_nav.get_by_role("button", name=label, exact=True).click()
+        return
+    bottom_nav = page.get_by_role("navigation", name="底部导航", exact=True)
+    if label in ("执行记录", "质量评估"):
+        page.get_by_role("button", name="设置", exact=True).click()
+        page.get_by_role("tab", name="开发者选项", exact=True).click()
+        page.get_by_role("button", name=f"打开{label}", exact=True).click()
+        return
+    bottom_nav.get_by_role("button", name=label, exact=True).click()
+
+
+def ensure_developer_mode(page: Page, enabled: bool = True) -> None:
+    navigate_view(page, "设置")
+    page.get_by_role("tab", name="开发者选项", exact=True).click()
+    switch = page.get_by_role("switch", name="开发者模式", exact=True)
+    expect(switch).to_be_visible()
+    current = switch.get_attribute("aria-checked") == "true"
+    if current != enabled:
+        switch.click()
+    expect(switch).to_have_attribute("aria-checked", "true" if enabled else "false")
 
 
 def verify_chat_navigation(page: Page) -> list[str]:
@@ -66,6 +87,7 @@ def verify_chat_navigation(page: Page) -> list[str]:
     page.route("**/api/v1/runs/*/cancel", cancel_run)
     page.on("request", record_cancellation)
     try:
+        ensure_developer_mode(page, True)
         navigate_view(page, "对话")
         page.get_by_role("button", name="新对话", exact=True).click()
         expect(composer).to_be_enabled()
@@ -75,7 +97,7 @@ def verify_chat_navigation(page: Page) -> list[str]:
         composer.fill("保留未发送的草稿")
         for view, label in (
             ("profile", "饮食偏好"),
-            ("plans", "饮食计划"),
+            ("plans", "周餐单"),
             ("traces", "执行记录"),
             ("evaluations", "质量评估"),
         ):
@@ -294,12 +316,19 @@ def main() -> None:
         try:
             page.goto(args.base_url)
             page.wait_for_load_state("networkidle")
-            page.get_by_role("button", name="功能导航", exact=True).click()
+            page.get_by_role("button", name="连接状态", exact=True).click()
             expect(page.get_by_text("服务已就绪", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
+            top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+            expect(top_nav).to_be_visible()
+            expect(top_nav.get_by_role("button", name="执行记录", exact=True)).to_have_count(0)
+            expect(top_nav.get_by_role("button", name="质量评估", exact=True)).to_have_count(0)
             expect(page.locator("#chat-activity")).not_to_be_visible()
             expect(page.get_by_role("region", name="历史会话列表")).to_be_visible()
-            checks.append("desktop history is visible and execution details start collapsed")
+            checks.append(
+                "desktop history is visible, developer tabs stay hidden by default, "
+                "and execution details start collapsed"
+            )
             token = os.getenv("NUTRIPILOT_ACCESS_TOKEN")
             if token:
                 page.screenshot(path=str(args.output_dir / "access.png"), full_page=True)
@@ -350,9 +379,13 @@ def main() -> None:
             page.screenshot(path=str(args.output_dir / "recommendation.png"), full_page=True)
             checks.append("recommendation includes authoritative nutrition/allergen explanations")
             checks.append("cards contain objective nutrients without recommendation reasons")
+            expect(page.get_by_role("button", name="查看执行记录", exact=True)).to_have_count(0)
+            ensure_developer_mode(page, True)
+            navigate_view(page, "对话")
             page.get_by_role("button", name="查看执行记录", exact=True).first.click()
             expect(page.get_by_role("heading", name="调用链回放")).to_be_visible()
-            checks.append("trace can be opened")
+            checks.append("trace can be opened once developer mode is enabled")
+            ensure_developer_mode(page, False)
             navigate_view(page, "对话")
             page.get_by_role("button", name="新对话", exact=True).click()
             page.get_by_role("textbox", name="发送给 NutriPilot 的消息").fill(
@@ -450,7 +483,7 @@ def main() -> None:
                 timeout=120000 if args.real else 15000
             )
             checks.append("plan preview preserves unknown personal portions and nutrition")
-            navigate_view(page, "饮食计划")
+            navigate_view(page, "周餐单")
             expect(page.get_by_role("heading", name="周餐单", exact=True)).to_be_visible()
             expect(page.locator(".diet-plan-slot li")).to_have_count(3, timeout=10000)
             saved_names = page.locator(".diet-plan-slot li > span").all_text_contents()
@@ -498,6 +531,7 @@ def main() -> None:
             checks.append("welcome images load and five responsive widths fit without overflow")
             page.set_viewport_size({"width": 390, "height": 844})
             expect(page.get_by_role("navigation", name="主导航")).not_to_be_visible()
+            expect(page.get_by_role("navigation", name="底部导航")).to_be_visible()
             expect(page.get_by_role("textbox", name="发送给 NutriPilot 的消息")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             page.screenshot(

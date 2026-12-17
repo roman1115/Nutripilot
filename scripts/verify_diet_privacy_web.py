@@ -65,7 +65,8 @@ def main() -> None:
                         "button", name="确认删除", exact=True
                     ).click()
                     expect(record).to_have_count(0)
-                    page.get_by_role("button", name="数据管理", exact=True).click()
+                    page.get_by_role("button", name="设置", exact=True).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     management = page.get_by_role("region", name="数据管理", exact=True)
                     trash = management.locator(".diet-trash-row").filter(has_text=name)
                     expect(management).to_have_attribute("aria-busy", "false")

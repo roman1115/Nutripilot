@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Coffee, Database, Edit3, Globe2, Moon, Plus, RefreshCw, Salad, ScanLine, Settings2, Sun, Target as TargetIcon, Trash2, Utensils, X } from "lucide-react";
+import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Coffee, Edit3, Globe2, Moon, Plus, RefreshCw, Salad, ScanLine, Settings2, Sun, Target as TargetIcon, Trash2, Utensils, X } from "lucide-react";
 import { ErrorNotice, LoadingState, PageHeader } from "../../components/Common";
-import type { ConnectionState } from "../../types";
+import type { ConnectionState, SettingsTab } from "../../types";
 import { dietGet, dietWrite, loadDrafts, loadLogs } from "./api";
 import { DietPreview } from "./DietPreview";
 import { IntakeEditor } from "./IntakeEditor";
 import { TargetsEditor } from "./TargetsEditor";
-import { FoodEditor, PersonalFoodsView } from "./PersonalFoodsView";
-import { DietSettings } from "./DietSettings";
+import { FoodEditor } from "./PersonalFoodsView";
 import { evidence, goalKeys, meals, nutrients, quantityText, rangeText } from "./types";
 import { ParseIntake } from "./ParseIntake";
-import { DataManagement } from "./DataManagement";
 import { DeviationView } from "./DeviationView";
 import { NutritionOverview } from "./NutritionOverview";
 import type { DayAnalysis, DayDeclaration, DietContext, DietItem, DietLog, Draft, LabelProposal, MealType, Page, Preview, Target, WeekAnalysis } from "./types";
@@ -18,16 +16,40 @@ import "./diet.css";
 
 function dateShift(date: string, days: number) { const parsed = new Date(`${date}T12:00:00Z`); parsed.setUTCDate(parsed.getUTCDate() + days); return parsed.toISOString().slice(0, 10); }
 function weekStart(date: string) { const weekday = new Date(`${date}T12:00:00Z`).getUTCDay(); return dateShift(date, -((weekday + 6) % 7)); }
+function mealCaloriesSummary(entries: DietLog[]): string | null {
+  const activeItems = entries.filter((entry) => !entry.deleted_at).flatMap((entry) => entry.items);
+  if (!activeItems.length) return null;
+  let low = 0;
+  let high = 0;
+  let known = 0;
+  for (const item of activeItems) {
+    const kcal = item.nutrition_snapshot.calories_kcal.value;
+    if (!kcal) continue;
+    const l = Number(kcal.lower);
+    const u = Number(kcal.upper);
+    if (!Number.isFinite(l) || !Number.isFinite(u)) continue;
+    low += l;
+    high += u;
+    known += 1;
+  }
+  if (!known) return null;
+  const formatted = rangeText({ lower: String(low), upper: String(high) }, "calories_kcal");
+  return known === activeItems.length ? formatted : `已知小计 ${formatted}`;
+}
 const sections = [
   { key: "records", label: "记录与分析", icon: Utensils },
   { key: "targets", label: "目标管理", icon: TargetIcon },
-  { key: "foods", label: "个人食物", icon: Salad },
-  { key: "data", label: "数据管理", icon: Database },
 ] as const;
 type DietSection = typeof sections[number]["key"];
 const mealIcons = { breakfast: Coffee, lunch: Sun, dinner: Moon, snack: Salad };
 
-export function DietView({ connection }: { connection: ConnectionState }) {
+export function DietView({
+  connection,
+  onOpenSettings,
+}: {
+  connection: ConnectionState;
+  onOpenSettings?: (tab?: SettingsTab) => void;
+}) {
   const [date, setDate] = useState(new URLSearchParams(location.search).get("diet_date") || "");
   const [granularity, setGranularity] = useState<"day" | "week">(new URLSearchParams(location.search).get("diet_granularity") === "week" ? "week" : "day");
   const [context, setContext] = useState<DietContext | null>(null);
@@ -37,7 +59,7 @@ export function DietView({ connection }: { connection: ConnectionState }) {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftCursor, setDraftCursor] = useState<string | null>(null);
   const [dayDeclaration, setDayDeclaration] = useState<DayDeclaration | null>(null);
-  const [section, setSection] = useState<DietSection>(() => { const value = new URLSearchParams(location.search).get("diet_section"); return value === "foods" || value === "data" || value === "targets" ? value : "records"; });
+  const [section, setSection] = useState<DietSection>(() => { const value = new URLSearchParams(location.search).get("diet_section"); return value === "targets" ? "targets" : "records"; });
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -45,7 +67,7 @@ export function DietView({ connection }: { connection: ConnectionState }) {
   const [success, setSuccess] = useState<string | null>(null);
   const [includeDeleted, setDeleted] = useState(false);
   const [nextCursor, setCursor] = useState<string | null>(null);
-  const [editor, setEditor] = useState<{ draft?: Draft; record?: DietLog } | null>(null);
+  const [editor, setEditor] = useState<{ draft?: Draft; record?: DietLog; mealType?: MealType } | null>(null);
   const [preview, setPreview] = useState<Draft | Preview | null>(null);
   const [parserOpen, setParserOpen] = useState(false);
   const [labelProposal, setLabelProposal] = useState<LabelProposal | null>(null);
@@ -97,7 +119,7 @@ export function DietView({ connection }: { connection: ConnectionState }) {
     }).catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "草稿读取失败"); });
     return () => { active = false; };
   }, [connection]);
-  const openEditor = (value: { draft?: Draft; record?: DietLog }) => {
+  const openEditor = (value: { draft?: Draft; record?: DietLog; mealType?: MealType }) => {
     setEditor(value); const url = new URL(location.href); if (value.draft) url.searchParams.set("diet_draft", value.draft.id); else url.searchParams.delete("diet_draft"); history.replaceState({}, "", url);
   };
   const closeEditor = () => { setEditor(null); const url = new URL(location.href); url.searchParams.delete("diet_draft"); history.replaceState({}, "", url); };
@@ -156,6 +178,9 @@ export function DietView({ connection }: { connection: ConnectionState }) {
     </article>
   );
   const recordDays = granularity === "day" ? [date] : [...new Set(records.map((record) => record.temporal.local_date))].sort();
+  const activeTarget = granularity === "day" && date
+    ? targets.find((row) => row.target.effective_date <= date && (!row.end_date_exclusive || date < row.end_date_exclusive))?.target ?? null
+    : null;
   return <div className="page-container diet-view">
     <PageHeader title="饮食记录" description="" eyebrow="" action={<div className="page-action-group">
       <button className="icon-button diet-refresh" title="刷新" aria-label="刷新" disabled={loading} onClick={() => void refresh()}><RefreshCw size={17} /></button>
@@ -169,7 +194,7 @@ export function DietView({ connection }: { connection: ConnectionState }) {
       <button key={key} aria-pressed={section === key} onClick={() => setSection(key)}><Icon size={17} aria-hidden="true" />{label}</button>
     ))}</nav>
     {error && <ErrorNotice message={error} />}{success && <p className="notice notice-success" role="status">{success}</p>}
-    {section !== "foods" && <div className="diet-toolbar">
+    <div className="diet-toolbar">
       <div className="diet-date">
         <button className="icon-button" title={granularity === "week" ? "上一周" : "前一天"} aria-label={granularity === "week" ? "上一周" : "前一天"} disabled={!date} onClick={() => setDate(dateShift(date, granularity === "week" ? -7 : -1))}><ChevronLeft size={18} /></button>
         <label><span className="sr-only">查询日期</span><input type="date" value={date} onChange={(event) => { if (event.target.value) setDate(event.target.value); }} required /></label>
@@ -177,17 +202,32 @@ export function DietView({ connection }: { connection: ConnectionState }) {
       </div>
       <button className="button button-ghost diet-today" disabled={!context || date === context.anchor.anchor_local_date} onClick={() => context && setDate(context.anchor.anchor_local_date)}>今天</button>
       <div className="diet-segment" aria-label="分析粒度">{(["day", "week"] as const).map((mode) => <button key={mode} aria-pressed={granularity === mode} onClick={() => setGranularity(mode)}>{mode === "day" ? "每日" : "每周"}</button>)}</div>
-      {context && <details className="diet-timezone-menu diet-disclosure">
-        <summary><Globe2 size={15} aria-hidden="true" /><span>{context.timezone}</span><ChevronDown size={14} aria-hidden="true" /></summary>
-        <div><DietSettings context={context} online={connection === "online"} onSaved={() => void refresh()} /></div>
-      </details>}
-    </div>}
-    {section === "data" ? start && end && <DataManagement start={start} end={end} online={connection === "online"} onChanged={() => void refresh()} />
-      : section === "foods" ? <PersonalFoodsView revision={revision} online={connection === "online"} onPreview={showPreview} />
-      : loading ? <LoadingState label="正在读取饮食记录" />
+      {context && (
+        <button
+          type="button"
+          className="button button-secondary button-compact diet-timezone-link"
+          title="前往设置修改记餐时区"
+          onClick={() => {
+            if (onOpenSettings) onOpenSettings("general");
+            else window.location.hash = "settings";
+          }}
+        >
+          <Globe2 size={15} aria-hidden="true" />
+          <span>{context.timezone}</span>
+        </button>
+      )}
+    </div>
+    {loading ? <LoadingState label="正在读取饮食记录" />
       : section === "targets" ? <section className="diet-targets">
         <div className="diet-section-heading"><div><h2>目标时间线</h2><p className="muted">{start} 至 {end}</p></div></div>
-        {targets.length ? targets.map(({ target, end_date_exclusive }) => <div className="diet-target-row" key={target.id}><div><strong>{target.effective_date}</strong><small>{end_date_exclusive ? `至 ${end_date_exclusive} 前一日` : "持续生效"}</small></div><div>{goalKeys.map((key) => <span key={key}>{nutrients[key].name} {target.goals[key] ? rangeText(target.goals[key], key) : "未设置"}</span>)}</div><div className="diet-event-actions"><button className="icon-button" aria-label="更正目标" title="更正目标" disabled={busy || connection !== "online"} onClick={() => setTargetEditor({ target })}><Edit3 size={17} /></button><button className="button button-secondary" disabled={busy || connection !== "online"} onClick={() => void stopTarget(target)}>从所选日期停用</button></div></div>)
+        {targets.length ? targets.map(({ target, end_date_exclusive }) => <div className="diet-target-row" key={target.id}>
+          <div className="diet-target-period">
+            <strong>{target.effective_date}</strong>
+            <span className={`diet-target-badge${end_date_exclusive ? " is-ended" : " is-active"}`}>{end_date_exclusive ? `至 ${end_date_exclusive} 前一日` : "持续生效"}</span>
+          </div>
+          <div className="diet-target-metrics">{goalKeys.map((key) => <span className="diet-target-metric" key={key}><em>{nutrients[key].name}</em><strong>{target.goals[key] ? rangeText(target.goals[key], key) : "未设置"}</strong></span>)}</div>
+          <div className="diet-event-actions"><button className="icon-button" aria-label="更正目标" title="更正目标" disabled={busy || connection !== "online"} onClick={() => setTargetEditor({ target })}><Edit3 size={17} /></button><button className="button button-secondary" disabled={busy || connection !== "online"} onClick={() => void stopTarget(target)}>从所选日期停用</button></div>
+        </div>)
           : <div className="diet-empty"><TargetIcon size={28} /><h3>所选日期没有营养目标</h3></div>}
       </section>
       : <>
@@ -201,7 +241,7 @@ export function DietView({ connection }: { connection: ConnectionState }) {
         <div className="diet-diary-layout">
           <section className="diet-records" aria-label="实际饮食">
             <div className="diet-section-heading"><div><h2>{granularity === "week" ? "本周饮食" : "实际饮食"}{includeDeleted ? "（含已删除）" : ""}</h2><p className="muted">{granularity === "week" ? `${start} 至 ${end}` : date}{records.length > 0 ? ` · 已加载 ${records.length} 条${nextCursor ? "，还有更多" : ""}` : ""}</p></div><label><input type="checkbox" checked={includeDeleted} onChange={(event) => setDeleted(event.target.checked)} />显示已删除记录</label></div>
-            {granularity === "day" && dayDeclaration && <div className="diet-day-status">
+            {granularity === "day" && dayDeclaration && <div className={`diet-day-status status-${dayDeclaration.status}`}>
               <span><i className={`diet-status-dot status-${dayDeclaration.status}`} aria-hidden="true" />{({ open: "尚未声明完整", complete: "已声明完整", no_intake: "已声明未食用" })[dayDeclaration.status]}</span>
               <details className="diet-disclosure diet-status-menu"><summary><Settings2 size={15} aria-hidden="true" />记录状态<ChevronDown size={14} aria-hidden="true" /></summary><div className="diet-event-actions">{(["open", "complete", "no_intake"] as const).map((status) => <button key={status} className="button button-secondary" disabled={busy || connection !== "online" || dayDeclaration.status === status || (status !== "open" && date > (context?.anchor.anchor_local_date || ""))} onClick={() => void declareDay(status)}>{({ open: "重新开放", complete: "声明已记完整", no_intake: "声明当天未食用" })[status]}</button>)}</div></details>
             </div>}
@@ -212,19 +252,26 @@ export function DietView({ connection }: { connection: ConnectionState }) {
                   const entries = records.filter((record) => record.temporal.local_date === day && record.temporal.meal_type === mealType);
                   if (!entries.length) return null;
                   const Icon = mealIcons[mealType];
+                  const mealKcal = mealCaloriesSummary(entries);
                   return <section className={`diet-meal meal-${mealType}`} key={mealType} aria-label={`${day} ${meals[mealType]}`}>
-                    <div className="diet-meal-heading"><Icon size={19} aria-hidden="true" /><h3>{meals[mealType]}</h3><span>{entries.length} 条{nextCursor ? "已加载记录" : "记录"}</span></div>
+                    <div className="diet-meal-heading">
+                      <span className="diet-meal-icon" aria-hidden="true"><Icon size={17} /></span>
+                      <h3>{meals[mealType]}</h3>
+                      {mealKcal && <span className="diet-meal-kcal">{mealKcal}</span>}
+                      <span className="diet-meal-count">{entries.length} 条{nextCursor ? "已加载记录" : "记录"}</span>
+                      <button type="button" className="icon-button diet-meal-add" title={`补记${meals[mealType]}`} aria-label={`补记${meals[mealType]}`} disabled={!context || connection !== "online"} onClick={() => openEditor({ mealType })}><Plus size={15} /></button>
+                    </div>
                     {entries.map(renderRecord)}
                   </section>;
                 })}
               </div>)}</div>}
             {nextCursor && <button className="button button-secondary diet-load-more" disabled={busy} onClick={() => void more()}>加载更多</button>}
           </section>
-          {analysis && <NutritionOverview analysis={analysis} onEditTarget={() => setTargetEditor({})} />}
+          {analysis && <NutritionOverview analysis={analysis} activeTarget={activeTarget} onEditTarget={() => setTargetEditor({})} />}
         </div>
         {start && end && <details className="diet-deviation-disclosure diet-disclosure"><summary><TargetIcon size={17} aria-hidden="true" />计划与实际偏差<ChevronDown size={16} aria-hidden="true" /></summary><DeviationView start={start} end={end} revision={revision} /></details>}
       </>}
-    {editor && <IntakeEditor date={date} initial={editor.draft} record={editor.record} onClose={closeEditor} onPreview={showPreview} onLabel={(draft) => { void dietGet<LabelProposal>(`/drafts/${draft.id}/label`).then((value) => { closeEditor(); setLabelProposal(value); }).catch((caught) => setError(String(caught))); }} onSplit={() => { closeEditor(); setSection("records"); setSuccess("已拆分到草稿箱，每餐仍需分别核对确认。"); void refresh(); }} />}
+    {editor && <IntakeEditor date={date} initial={editor.draft} record={editor.record} defaultMealType={editor.mealType} onClose={closeEditor} onPreview={showPreview} onLabel={(draft) => { void dietGet<LabelProposal>(`/drafts/${draft.id}/label`).then((value) => { closeEditor(); setLabelProposal(value); }).catch((caught) => setError(String(caught))); }} onSplit={() => { closeEditor(); setSection("records"); setSuccess("已拆分到草稿箱，每餐仍需分别核对确认。"); void refresh(); }} />}
     {labelProposal && <FoodEditor label={labelProposal} onClose={() => setLabelProposal(null)} onPreview={(value) => { setLabelProposal(null); showPreview(value); }} />}
     {parserOpen && <ParseIntake imageEnabled={!!context?.capabilities.image} onClose={() => setParserOpen(false)} onDraft={(draft) => { setParserOpen(false); openEditor({ draft }); void refresh(); }} />}
     {targetEditor && <TargetsEditor date={date} target={targetEditor.target} onClose={() => setTargetEditor(null)} onPreview={showPreview} />}

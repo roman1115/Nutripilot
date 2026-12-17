@@ -37,8 +37,11 @@ def record_error(errors: list[str], error: Error) -> None:
 
 
 def navigate_view(page: Page, label: str) -> None:
-    page.get_by_role("button", name="功能导航", exact=True).click()
-    page.get_by_role("navigation", name="主导航", exact=True).get_by_role(
+    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+    if top_nav.is_visible():
+        top_nav.get_by_role("button", name=label, exact=True).click()
+        return
+    page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
         "button", name=label, exact=True
     ).click()
 
@@ -230,11 +233,9 @@ def main() -> None:
                     drawer.get_by_role("button", name="关闭会话记忆", exact=True).click()
                     checks.append("chat memory drawer logical forget and physical purge verified")
 
-                    # 3. #diet DataManagement: export scope & long-term memory purge
-                    navigate_view(page, "饮食记录")
-                    page.get_by_role("navigation", name="饮食视图").get_by_role(
-                        "button", name="数据管理", exact=True
-                    ).click()
+                    # 3. #settings DataManagement: export scope & long-term memory purge
+                    page.get_by_role("button", name="设置", exact=True).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     dm = page.locator("section[aria-label='数据管理']")
                     expect(dm).to_be_visible(timeout=10000)
                     expect(dm).to_contain_text("长期记忆")

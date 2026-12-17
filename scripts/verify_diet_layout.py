@@ -7,7 +7,7 @@ import json
 from functools import partial
 from pathlib import Path
 
-from playwright.sync_api import Error, Request, Route, expect, sync_playwright
+from playwright.sync_api import Error, Page, Request, Route, expect, sync_playwright
 
 
 def record_error(errors: list[str], error: Error) -> None:
@@ -17,6 +17,16 @@ def record_error(errors: list[str], error: Error) -> None:
 def record_write(writes: list[str], request: Request) -> None:
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         writes.append(request.method + " " + request.url)
+
+
+def navigate_primary(page: Page, label: str) -> None:
+    top_nav = page.get_by_role("navigation", name="主导航", exact=True)
+    if top_nav.is_visible():
+        top_nav.get_by_role("button", name=label, exact=True).click()
+        return
+    page.get_by_role("navigation", name="底部导航", exact=True).get_by_role(
+        "button", name=label, exact=True
+    ).click()
 
 
 def summary_case(scenario: str, route: Route) -> None:
@@ -86,7 +96,7 @@ def main() -> None:
                     expect(page.get_by_role("region", name="实际饮食", exact=True)).to_be_visible()
                     bounds = page.locator(".diet-records").bounding_box()
                     assert bounds is not None and bounds["y"] < height * .8
-                    assert page.locator(".diet-timezone-menu").get_attribute("open") is None
+                    expect(page.locator(".diet-timezone-link")).to_be_visible()
                     drafts = page.locator(".diet-drafts")
                     if drafts.count():
                         assert drafts.get_attribute("open") is None
@@ -110,11 +120,16 @@ def main() -> None:
                     target_tab = page.get_by_role("button", name="目标管理", exact=True)
                     expect(target_tab).to_have_attribute("aria-pressed", "true")
                     page.screenshot(path=str(args.output_dir / f"{width}-targets.png"))
+                    navigate_primary(page, "私人食谱")
                     page.get_by_role("button", name="个人食物", exact=True).click()
                     expect(page.locator(".diet-personal-foods")).to_be_visible()
-                    page.get_by_role("button", name="数据管理", exact=True).click()
-                    expect(page.get_by_label("查询日期", exact=True)).to_be_visible()
+                    page.get_by_role("button", name="设置", exact=True).click()
+                    page.get_by_role("tab", name="数据与隐私", exact=True).click()
                     expect(page.get_by_role("region", name="数据管理", exact=True)).to_be_visible()
+                    page.get_by_role("tab", name="常规与时区", exact=True).click()
+                    expect(page.get_by_label("记餐时区", exact=True)).to_be_visible()
+                    assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
+                    navigate_primary(page, "饮食记录")
                     page.get_by_role("button", name="记录与分析", exact=True).click()
                     page.get_by_role("button", name="每日", exact=True).click()
                     expect(page.locator(".diet-day-status")).to_be_visible()
@@ -125,10 +140,6 @@ def main() -> None:
                     )
                     page.get_by_role("button", name="今天", exact=True).click()
                     expect(page.get_by_label("查询日期", exact=True)).to_have_value(day)
-                    page.locator(".diet-timezone-menu > summary").click()
-                    expect(page.get_by_label("记餐时区", exact=True)).to_be_visible()
-                    assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
-                    page.locator(".diet-timezone-menu > summary").click()
                     if width == 1440:
                         for scenario in ("unknown", "partial", "overlap"):
                             handler = partial(summary_case, scenario)
