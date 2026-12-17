@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 462" width="1280" height="462" role="img" aria-label="NutriPilot 在线对话 LangGraph 执行主干">
+  <defs>
+    <style>
+      .font-base {
+        font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Inter", system-ui, -apple-system, sans-serif;
+      }
+      .title { font-size: 20px; font-weight: 700; fill: #231F1B; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #6E665C; }
+      .legend-text { font-size: 11px; font-weight: 600; fill: #4E473F; }
+      .node-title { font-size: 12.5px; font-weight: 700; fill: #231F1B; }
+      .node-sub { font-size: 10.5px; font-weight: 500; fill: #625B52; }
+      .pill-text { font-size: 12px; font-weight: 700; fill: #FFFFFF; }
+      .edge-label { font-size: 10px; font-weight: 600; fill: #514A41; }
+      .track-label { font-size: 11px; font-weight: 700; letter-spacing: 0.4px; }
+    </style>
+
+    <filter id="node-shadow" x="-6%" y="-10%" width="112%" height="128%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#2D2418" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arr-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#C6632A"/>
+    </marker>
+    <marker id="arr-sage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1F6B4E"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#355C7D"/>
+    </marker>
+    <marker id="arr-guard" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9E4A3B"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94662C"/>
+    </marker>
+  </defs>
+
+  <!-- 画布背景 -->
+  <rect x="1" y="1" width="1278" height="460" rx="20" fill="#FBF9F5" stroke="#E5DFD3" stroke-width="1.5"/>
+
+  <!-- 标题与图例 -->
+  <text x="36" y="42" class="font-base title">在线对话 LangGraph 执行主干</text>
+  <text x="36" y="62" class="font-base subtitle">对应 src/nutripilot/agent/graph.py 单一状态机 · 节点级 Checkpoint 与流式增量安全护栏</text>
+
+  <g transform="translate(808, 28)">
+    <rect x="0" y="0" width="128" height="28" rx="14" fill="#FFFFFF" stroke="#D8D0C3"/>
+    <line x1="14" y1="14" x2="34" y2="14" stroke="#C6632A" stroke-width="2.2"/>
+    <text x="41" y="18" class="font-base legend-text">核心编排主干</text>
+
+    <rect x="138" y="0" width="142" height="28" rx="14" fill="#FFFFFF" stroke="#D8D0C3"/>
+    <line x1="152" y1="14" x2="172" y2="14" stroke="#9E4A3B" stroke-width="2"/>
+    <text x="179" y="18" class="font-base legend-text">拦截 / 轻分支收口</text>
+
+    <rect x="290" y="0" width="146" height="28" rx="14" fill="#FFFFFF" stroke="#D8D0C3"/>
+    <line x1="304" y1="14" x2="324" y2="14" stroke="#94662C" stroke-width="2" stroke-dasharray="4 3"/>
+    <text x="331" y="18" class="font-base legend-text">人工确认 / 续跑</text>
+  </g>
+
+  <!-- 三轨淡色背景带 -->
+  <rect x="28" y="82" width="1224" height="96" rx="12" fill="#F8F3EC" stroke="#EAE1D3"/>
+  <text x="44" y="102" class="font-base track-label" fill="#9E4A3B">安全拦截 / 回忆与轻分支轨道</text>
+
+  <rect x="28" y="190" width="1224" height="128" rx="12" fill="#FDF6F0" stroke="#EED5C2"/>
+  <text x="44" y="210" class="font-base track-label" fill="#C6632A">核心推理、工具循环与事实核验主干</text>
+
+  <rect x="28" y="330" width="1224" height="106" rx="12" fill="#F6F2EA" stroke="#E4DAC7"/>
+  <text x="184" y="350" class="font-base track-label" fill="#94662C">Human-in-the-loop 预览确认与数据写入轨道</text>
+
+  <!-- ==================== 中轨主干节点 (y=242, h=52) ==================== -->
+  <!-- 1. START -->
+  <rect x="42" y="250" width="56" height="36" rx="18" fill="#1F6B4E" filter="url(#node-shadow)"/>
+  <text x="70" y="272" text-anchor="middle" class="font-base pill-text">START</text>
+
+  <!-- 2. memory_load -->
+  <rect x="116" y="242" width="96" height="52" rx="10" fill="#FFFFFF" stroke="#D5C8B8" filter="url(#node-shadow)"/>
+  <text x="164" y="264" text-anchor="middle" class="font-base node-title">memory_load</text>
+  <text x="164" y="281" text-anchor="middle" class="font-base node-sub">加载画像与记忆</text>
+
+  <!-- 3. RiskGuard -->
+  <rect x="230" y="242" width="92" height="52" rx="10" fill="#FFF7F5" stroke="#DFB4AB" filter="url(#node-shadow)"/>
+  <text x="276" y="264" text-anchor="middle" class="font-base node-title" fill="#8C3629">RiskGuard</text>
+  <text x="276" y="281" text-anchor="middle" class="font-base node-sub">风险入口检测</text>
+
+  <!-- 4. Context Freeze -->
+  <rect x="340" y="242" width="114" height="52" rx="10" fill="#FFFFFF" stroke="#E4CDBA" filter="url(#node-shadow)"/>
+  <text x="397" y="264" text-anchor="middle" class="font-base node-title">Context Freeze</text>
+  <text x="397" y="281" text-anchor="middle" class="font-base node-sub">prepare · summarize</text>
+
+  <!-- 5. IntentAgent -->
+  <rect x="472" y="242" width="96" height="52" rx="10" fill="#FFFFFF" stroke="#E4CDBA" filter="url(#node-shadow)"/>
+  <text x="520" y="264" text-anchor="middle" class="font-base node-title">IntentAgent</text>
+  <text x="520" y="281" text-anchor="middle" class="font-base node-sub">意图与槽位路由</text>
+
+  <!-- 6. PlannerAgent -->
+  <rect x="588" y="242" width="100" height="52" rx="10" fill="#FFFFFF" stroke="#E4CDBA" filter="url(#node-shadow)"/>
+  <text x="638" y="264" text-anchor="middle" class="font-base node-title">PlannerAgent</text>
+  <text x="638" y="281" text-anchor="middle" class="font-base node-sub">工具白名单规划</text>
+
+  <!-- 7. ToolExecutor -->
+  <rect x="720" y="242" width="104" height="52" rx="10" fill="#FAF6EE" stroke="#D9C199" stroke-width="1.3" filter="url(#node-shadow)"/>
+  <text x="772" y="264" text-anchor="middle" class="font-base node-title" fill="#7D5320">ToolExecutor</text>
+  <text x="772" y="281" text-anchor="middle" class="font-base node-sub">本地 · MCP · 扩展</text>
+
+  <!-- 8. Recommendation -->
+  <rect x="844" y="242" width="108" height="52" rx="10" fill="#FFFFFF" stroke="#E4CDBA" filter="url(#node-shadow)"/>
+  <text x="898" y="264" text-anchor="middle" class="font-base node-title">Recommend</text>
+  <text x="898" y="281" text-anchor="middle" class="font-base node-sub">结构化输出与流式</text>
+
+  <!-- 9. OutputGuard -->
+  <rect x="970" y="242" width="102" height="52" rx="10" fill="#F2F7F4" stroke="#B4D4C1" stroke-width="1.3" filter="url(#node-shadow)"/>
+  <text x="1021" y="264" text-anchor="middle" class="font-base node-title" fill="#1F6B4E">OutputGuard</text>
+  <text x="1021" y="281" text-anchor="middle" class="font-base node-sub">Fact Grounding</text>
+
+  <!-- 10. memory_finalize + END -->
+  <rect x="1092" y="242" width="76" height="52" rx="10" fill="#FFFFFF" stroke="#D5C8B8" filter="url(#node-shadow)"/>
+  <text x="1130" y="264" text-anchor="middle" class="font-base node-title">finalize</text>
+  <text x="1130" y="281" text-anchor="middle" class="font-base node-sub">落盘记忆</text>
+
+  <rect x="1192" y="250" width="46" height="36" rx="18" fill="#355C7D" filter="url(#node-shadow)"/>
+  <text x="1215" y="272" text-anchor="middle" class="font-base pill-text">END</text>
+
+  <!-- 中轨主线箭头 -->
+  <line x1="98" y1="268" x2="111" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="212" y1="268" x2="225" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="322" y1="268" x2="335" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="454" y1="268" x2="467" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="568" y1="268" x2="583" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+
+  <!-- Planner <-> ToolExecutor 双向循环 -->
+  <line x1="688" y1="259" x2="715" y2="259" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="720" y1="277" x2="693" y2="277" stroke="#94662C" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+
+  <line x1="824" y1="268" x2="839" y2="268" stroke="#C6632A" stroke-width="1.8" marker-end="url(#arr-main)"/>
+  <line x1="952" y1="268" x2="965" y2="268" stroke="#1F6B4E" stroke-width="1.8" marker-end="url(#arr-sage)"/>
+  <line x1="1072" y1="268" x2="1087" y2="268" stroke="#1F6B4E" stroke-width="1.8" marker-end="url(#arr-sage)"/>
+  <line x1="1168" y1="268" x2="1187" y2="268" stroke="#355C7D" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+
+  <!-- ==================== 上轨分支节点 (y=120, h=42) ==================== -->
+  <!-- blocked -->
+  <rect x="230" y="120" width="114" height="42" rx="9" fill="#FFFFFF" stroke="#DFB4AB" filter="url(#node-shadow)"/>
+  <text x="287" y="139" text-anchor="middle" class="font-base node-title" fill="#8C3629">blocked</text>
+  <text x="287" y="154" text-anchor="middle" class="font-base node-sub">高危医疗 / 越界拦截</text>
+
+  <!-- history_recall -->
+  <rect x="465" y="120" width="110" height="42" rx="9" fill="#FFFFFF" stroke="#E0D2C0" filter="url(#node-shadow)"/>
+  <text x="520" y="139" text-anchor="middle" class="font-base node-title">history_recall</text>
+  <text x="520" y="154" text-anchor="middle" class="font-base node-sub">向量回忆历史片段</text>
+
+  <!-- scope / clarify -->
+  <rect x="632" y="120" width="128" height="42" rx="9" fill="#FFFFFF" stroke="#E0D2C0" filter="url(#node-shadow)"/>
+  <text x="696" y="139" text-anchor="middle" class="font-base node-title">scope / clarify</text>
+  <text x="696" y="154" text-anchor="middle" class="font-base node-sub">范围说明 / 缺参追问</text>
+
+  <!-- diet_tools -->
+  <rect x="812" y="120" width="128" height="42" rx="9" fill="#FFFFFF" stroke="#E0D2C0" filter="url(#node-shadow)"/>
+  <text x="876" y="139" text-anchor="middle" class="font-base node-title">diet_tools</text>
+  <text x="876" y="154" text-anchor="middle" class="font-base node-sub">结构化记餐与饮食草稿</text>
+
+  <!-- 上轨连线 -->
+  <!-- RiskGuard -> blocked -->
+  <line x1="276" y1="242" x2="276" y2="167" stroke="#9E4A3B" stroke-width="1.6" marker-end="url(#arr-guard)"/>
+  <!-- IntentAgent <-> history_recall -->
+  <line x1="506" y1="242" x2="506" y2="167" stroke="#94662C" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+  <line x1="534" y1="162" x2="534" y2="237" stroke="#94662C" stroke-width="1.5" marker-end="url(#arr-amber)"/>
+  <!-- IntentAgent -> scope / clarify & diet_tools (y=218 低于文字且高于卡片) -->
+  <path d="M 558 242 L 558 218 L 696 218 L 696 167" fill="none" stroke="#9E4A3B" stroke-width="1.4" marker-end="url(#arr-guard)"/>
+  <path d="M 696 218 L 876 218 L 876 167" fill="none" stroke="#9E4A3B" stroke-width="1.4" marker-end="url(#arr-guard)"/>
+
+  <!-- 上轨统一右侧汇入 finalize (y=102，在标签右侧 287..1130 水平走线，完全不压文字) -->
+  <path d="M 287 120 L 287 102 L 1130 102 L 1130 237" fill="none" stroke="#9E4A3B" stroke-width="1.4" marker-end="url(#arr-guard)"/>
+  <path d="M 696 120 L 696 102" fill="none" stroke="#9E4A3B" stroke-width="1.4"/>
+  <path d="M 876 120 L 876 102" fill="none" stroke="#9E4A3B" stroke-width="1.4"/>
+
+  <!-- ==================== 下轨确认写入节点 (y=368, h=50) ==================== -->
+  <!-- Human Confirmation -->
+  <rect x="688" y="368" width="168" height="50" rx="10" fill="#FFFFFF" stroke="#D9BA89" stroke-width="1.4" filter="url(#node-shadow)"/>
+  <text x="772" y="390" text-anchor="middle" class="font-base node-title" fill="#82561B">Human Confirmation</text>
+  <text x="772" y="407" text-anchor="middle" class="font-base node-sub">高风险写入预览与幂等确认</text>
+
+  <!-- diet_commit -->
+  <rect x="914" y="368" width="142" height="50" rx="10" fill="#FFFFFF" stroke="#B4D4C1" stroke-width="1.3" filter="url(#node-shadow)"/>
+  <text x="985" y="390" text-anchor="middle" class="font-base node-title" fill="#1F6B4E">diet_commit</text>
+  <text x="985" y="407" text-anchor="middle" class="font-base node-sub">正式提交记餐 / 餐单</text>
+
+  <!-- 下轨连线 -->
+  <!-- memory_load -> Human Confirmation (待确认续跑) -->
+  <path d="M 164 294 L 164 393 L 683 393" fill="none" stroke="#94662C" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arr-amber)"/>
+  <rect x="326" y="382" width="150" height="20" rx="10" fill="#FFFFFF" stroke="#E4DAC7"/>
+  <text x="401" y="396" text-anchor="middle" class="font-base edge-label">待确认任务恢复直达</text>
+
+  <!-- ToolExecutor <-> Human Confirmation -->
+  <line x1="757" y1="294" x2="757" y2="363" stroke="#94662C" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <line x1="787" y1="368" x2="787" y2="299" stroke="#1F6B4E" stroke-width="1.6" marker-end="url(#arr-sage)"/>
+
+  <!-- Human Confirmation -> diet_commit -> finalize -->
+  <line x1="856" y1="393" x2="909" y2="393" stroke="#1F6B4E" stroke-width="1.7" marker-end="url(#arr-sage)"/>
+  <path d="M 1056 393 L 1130 393 L 1130 299" fill="none" stroke="#1F6B4E" stroke-width="1.7" marker-end="url(#arr-sage)"/>
+</svg>

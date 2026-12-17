@@ -34,28 +34,26 @@ NutriPilot 对标 **CookHero** 产品完整度构建日常饮食决策与饮食�
 
 ## 🏗️ 系统架构
 
-```mermaid
-flowchart LR
-    U["用户端 Web (React 19 + TS)"] --> API["FastAPI API / 鉴权与幂等控制"]
-    API --> W["独立持久 Worker"]
-    W --> R["RiskGuard"]
-    R --> I["IntentAgent"]
-    I --> S{"Supervisor"}
-    S --> C["Clarify"]
-    S --> P["PlannerAgent"]
-    P --> T["ToolExecutor"]
-    T --> P
-    T --> H["Human Confirmation (预览确认)"]
-    H --> T
-    P --> A["RecommendationAgent"]
-    A --> O["Fact Grounding + OutputGuard"]
-    O --> U
-    T --> L["本地饮食工具 / 专家子代理"]
-    T --> M["MCP Client"]
-    M --> N["Nutrition MCP (Streamable HTTP)"]
-    M --> EMCP["外部只读 MCP / 联网研究"]
-    N --> DB["PostgreSQL + Qdrant + Redis"]
-```
+### 1. 全局分层架构
+
+![NutriPilot 系统分层架构](docs/assets/system-architecture.svg)
+
+### 2. 在线对话 LangGraph 执行主干
+
+![NutriPilot 在线对话 LangGraph 执行主干](docs/assets/agent-workflow.svg)
+
+### 3. 核心分层与代码目录对照
+
+| 架构层次 | 核心代码路径 | 主要职责与关键机制 |
+| :--- | :--- | :--- |
+| **前端应用层** | [web/src/features/](web/src/features/) | 温馨自然食谱风 5 Tab 工作台、独立设置中心（`settings`）、Slide-over Drawer 表单、SSE 流式渲染与断线恢复 |
+| **API 与任务调度层** | [src/nutripilot/api/](src/nutripilot/api/) · [src/nutripilot/application/](src/nutripilot/application/) · [src/nutripilot/worker.py](src/nutripilot/worker.py) | FastAPI 接口、令牌/本地单人鉴权、幂等与乐观锁校验、独立 Worker 持久队列消费与 SSE 重放 |
+| **多智能体编排与安全层** | [src/nutripilot/agent/](src/nutripilot/agent/) · [src/nutripilot/safety/](src/nutripilot/safety/) · [src/nutripilot/model_gateway/](src/nutripilot/model_gateway/) | LangGraph 单一编排图、Token/耗时预算门禁、`RiskGuard` / `OutputGuard` 过敏原与出处核验、高风险写入预览确认 |
+| **记忆与检索层** | [src/nutripilot/memory/](src/nutripilot/memory/) · [src/nutripilot/retrieval/](src/nutripilot/retrieval/) | 会话摘要压缩、长期画像与记忆管理（逻辑遗忘 / 物理擦除）、Qdrant 向量检索与 BGE / Lexical 重排 |
+| **工具与只读扩展层** | [src/nutripilot/tools/](src/nutripilot/tools/) · [apps/nutrition_mcp/](apps/nutrition_mcp/) | 饮食/餐单/私人食谱本地工具、Streamable HTTP Nutrition MCP、Tavily 联网研究、AES-256-GCM 凭据加密与外部只读 MCP / 专家子代理 |
+| **基础设施与评测层** | [src/nutripilot/infrastructure/](src/nutripilot/infrastructure/) · [src/nutripilot/tracing/](src/nutripilot/tracing/) · [src/nutripilot/evaluation/](src/nutripilot/evaluation/) | PostgreSQL / Redis / Qdrant 适配、`FencedCheckpointer` 节点级恢复、Trace 调用链回放与 60 场景离线评测基线 |
+
+> **双运行形态**：Docker 生产/持久模式（`web` + `api` + `worker` + `nutrition-mcp` + `postgres` + `redis` + `qdrant`）与离线演示模式（内存存储 + 进程内 MCP + `FakeModelGateway` / Hashing 向量）共用同一套领域模型与 LangGraph 编排核心。
 
 ---
 
